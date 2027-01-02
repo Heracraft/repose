@@ -20,6 +20,7 @@ import (
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/ca/sshca"
 	"github.com/heracraft/repose/internal/db"
+	"github.com/heracraft/repose/internal/localaddr"
 )
 
 // Names of the platform secrets that hold the CA material.
@@ -285,6 +286,11 @@ func (c *CA) NewGuestHostKey(ctx context.Context, principals []string) (*GuestHo
 	return &GuestHostKey{PrivateKeyPEM: priv, Certificate: sshca.Marshal(cert)}, nil
 }
 
+// OwnedHostCertTTL is the validity of an owned host's local SSH edge host
+// certificate (<host-id>.host.repose, DECISIONS I-3041). Re-signed on Hello
+// whenever hostd reconnects or rotates.
+const OwnedHostCertTTL = 30 * 24 * time.Hour
+
 // SignHostCert signs a host certificate for an existing public key (the
 // gateway's host key, `repose-admin ca sign-host`).
 func (c *CA) SignHostCert(ctx context.Context, pub ssh.PublicKey, principals []string, ttl time.Duration) (string, error) {
@@ -294,6 +300,33 @@ func (c *CA) SignHostCert(ctx context.Context, pub ssh.PublicKey, principals []s
 	}
 	now := time.Now()
 	cert, err := c.host.SignHost(sshca.HostCert{PublicKey: pub, KeyID: "host:" + principals[0], Principals: principals, Serial: uint64(serial), ValidAfter: now.Add(-time.Minute), ValidBefore: now.Add(ttl)})
+	if err != nil {
+		return "", err
+	}
+	return sshca.Marshal(cert), nil
+}
+
+// SignOwnedHostCert signs a Host CA certificate bound exclusively to
+// <host-id>.host.repose for an owned host's local SSH edge (DECISIONS I-3041).
+// It never includes ssh.repose.run, wildcards, or guest CIDR principals.
+func (c *CA) SignOwnedHostCert(ctx context.Context, hostID uuid.UUID, pub ssh.PublicKey) (string, error) {
+	principal := localaddr.HostPrincipal(hostID.String())
+	if principal == "" {
+		return "", fmt.Errorf("invalid host id %q", hostID)
+	}
+	serial, err := nextSerial(ctx, c.pool)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now()
+	cert, err := c.host.SignHost(sshca.HostCert{
+		PublicKey:   pub,
+		KeyID:       "owned-host:" + hostID.String(),
+		Principals:  []string{principal},
+		Serial:      uint64(serial),
+		ValidAfter:  now.Add(-time.Minute),
+		ValidBefore: now.Add(OwnedHostCertTTL),
+	})
 	if err != nil {
 		return "", err
 	}
@@ -335,6 +368,11 @@ func (c *CA) Revoke(ctx context.Context, userID uuid.UUID, serial int64) error {
 		}
 	}
 	_, err = store.Audit(ctx, c.pool, "user:"+userID.String(), "cert_revoke", fmt.Sprint(serial), nil)
+	if err == nil {
+		// Best-effort wake of api-grpc's localedge listener so owned hosts drop
+		// revoked sessions within milliseconds across replicas (DECISIONS I-3041).
+		_, _ = c.pool.Exec(ctx, "select pg_notify('cert_revoked', $1)", userID.String())
+	}
 	return err
 }
 
@@ -347,7 +385,27 @@ func (c *CA) RevokeAll(ctx context.Context, userID uuid.UUID, actor string) (int
 	if _, err := store.Audit(ctx, c.pool, actor, "cert_revoke_all", userID.String(), map[string]any{"count": tag.RowsAffected()}); err != nil {
 		return 0, err
 	}
+	_, _ = c.pool.Exec(ctx, "select pg_notify('cert_revoked', $1)", userID.String())
 	return tag.RowsAffected(), nil
+}
+
+// RevokedForUser lists unexpired revoked user certificate serials for one
+// account, pushed to that account's owned hosts (DECISIONS I-3041).
+func (c *CA) RevokedForUser(ctx context.Context, userID uuid.UUID) ([]int64, error) {
+	rows, err := c.pool.Query(ctx, "select serial from certificates where user_id = $1 and kind = 'user' and revoked_at is not null and expires_at > now() - interval '1 hour' order by serial", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var s int64
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 // RevokedSince lists serials revoked after since (the gateway's poll);

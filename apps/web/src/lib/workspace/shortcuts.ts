@@ -1,5 +1,6 @@
 import { allowChoice } from './approvalChoice.svelte';
 import { findModelVariantGroup } from './modelVariants';
+import { deskSession } from './deskSession.svelte';
 import { goalWaiting } from './goals';
 import {
 	formatShortcut,
@@ -111,6 +112,29 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function isComposerTarget(target: EventTarget | null): boolean {
 	return target instanceof HTMLElement && target.classList.contains('composer-input');
+}
+
+/** The thread's own composer, and no field of a card, a dialog or a rename. */
+function isThreadComposer(target: EventTarget | null): boolean {
+	return (
+		isComposerTarget(target) &&
+		!(target as HTMLElement).closest('.approval-card, .mob-card, [role="dialog"]')
+	);
+}
+
+/**
+ * Option typed a letter of the text: "[" is Option+5 on a German Mac and Option+Shift+5 on a
+ * French one. A US layout prints no ASCII with Option, so the shortcuts lose nothing there.
+ */
+function optionTypes(e: KeyboardEvent, apple: boolean): boolean {
+	return apple && e.altKey && !e.metaKey && !e.ctrlKey && /^[!-~]$/.test(e.key);
+}
+
+/** The digit of Option+1 to Option+9, by the key's place: Option prints another letter on a Mac. */
+function tabPlace(e: KeyboardEvent): number | null {
+	if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return null;
+	const digit = /^Digit([1-9])$/.exec(e.code)?.[1] ?? (!e.code && /^[1-9]$/.test(e.key) ? e.key : null);
+	return digit ? Number(digit) : null;
 }
 
 function hasInputText(target: EventTarget | null): boolean {
@@ -529,6 +553,8 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 					pending.kind !== 'questionnaire'
 				) {
 					e.preventDefault();
+					// A held key decides one request and no more: each decision takes its own press.
+					if (e.repeat) return;
 					if (wantsAllow) {
 						const choice = allowChoice(pending);
 						void workspaceStore.decideApproval(
@@ -638,8 +664,61 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			return;
 		}
 
-		// Needs You cycling (non-editable only when bound to Alt+Arrow).
-		if (!editable && !e.defaultPrevented) {
+		if (editable && optionTypes(e, apple)) return;
+
+		// Desk tabs. A browser keeps mod+W, mod+1 to 9 and Ctrl+Tab, so the defaults are Option combos.
+		if (matchAction(e, 'tab-prev', apple)) {
+			e.preventDefault();
+			deskSession.step(-1);
+			return;
+		}
+		if (matchAction(e, 'tab-next', apple)) {
+			e.preventDefault();
+			deskSession.step(1);
+			return;
+		}
+		if (matchAction(e, 'tab-close', apple)) {
+			e.preventDefault();
+			if (!e.repeat) deskSession.close();
+			return;
+		}
+		if (matchAction(e, 'tab-reopen', apple)) {
+			e.preventDefault();
+			if (!e.repeat) deskSession.reopen();
+			return;
+		}
+		// What the shown thread's agent put beside it, one step at a time.
+		if (matchAction(e, 'desk-prev', apple)) {
+			e.preventDefault();
+			if (!e.repeat) deskSession.walk(-1);
+			return;
+		}
+		if (matchAction(e, 'desk-next', apple)) {
+			e.preventDefault();
+			if (!e.repeat) deskSession.walk(1);
+			return;
+		}
+		// Rename works from the composer too. Any other field keeps its keys, and a row of the rail
+		// that has the focus renames itself.
+		if (
+			!e.defaultPrevented &&
+			(!editable || isThreadComposer(e.target)) &&
+			matchAction(e, 'rename-thread', apple)
+		) {
+			if (deskSession.requestRename()) e.preventDefault();
+			return;
+		}
+		// Option+1 to 9: the tab at that place, nine the last one. A key you bound yourself wins.
+		const place = tabPlace(e);
+		if (place && shortcutPrefs.findByCombo(`⌥${place}`, apple).length === 0) {
+			e.preventDefault();
+			if (!e.repeat) deskSession.jump(place);
+			return;
+		}
+
+		// Needs You cycling. The composer lets it through, draft or not: a waiting agent interrupts
+		// you while you type, and the draft stays with its thread. Any other field keeps the keys.
+		if ((!editable || isThreadComposer(e.target)) && !e.defaultPrevented) {
 			if (matchAction(e, 'needs-next', apple)) {
 				e.preventDefault();
 				jumpNeedsYou(1);
@@ -650,6 +729,8 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 				jumpNeedsYou(-1);
 				return;
 			}
+		}
+		if (!editable && !e.defaultPrevented) {
 			if (matchAction(e, 'thread-back', apple)) {
 				if (stepThreadHistory(-1)) e.preventDefault();
 				return;

@@ -4,5 +4,7 @@ This is a test from repose.
 
 Notification settings: https://repose.run/settings/notifications
 
+Open Workspace: https://repose.run/workspace
+
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

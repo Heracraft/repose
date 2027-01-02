@@ -147,11 +147,14 @@ COPY rootfs/ /
 COPY terminfo/ghostty.terminfo /tmp/ghostty.terminfo
 RUN tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo && rm -f /tmp/ghostty.terminfo
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
-COPY patches/virtgpu-vram-16k-align.patch patches/mesa-gfxstream-3ext.patch /usr/local/share/repose/patches/
+COPY patches/virtgpu-vram-16k-align.patch patches/mesa-gfxstream-3ext.patch patches/mesa-gfxstream-ring-lockfree.patch patches/mesa-gfxstream-buffer-view-lru.patch /usr/local/share/repose/patches/
 COPY scripts/build-virtgpu-arm64.sh scripts/build-mesa-gfxstream-arm64.sh /tmp/
 RUN if [ "${TARGETARCH}" = "arm64" ]; then \
       bash /tmp/build-virtgpu-arm64.sh /usr/local/share/repose/patches/virtgpu-vram-16k-align.patch && \
-      bash /tmp/build-mesa-gfxstream-arm64.sh /usr/local/share/repose/patches/mesa-gfxstream-3ext.patch; \
+      bash /tmp/build-mesa-gfxstream-arm64.sh \
+        /usr/local/share/repose/patches/mesa-gfxstream-3ext.patch \
+        /usr/local/share/repose/patches/mesa-gfxstream-ring-lockfree.patch \
+        /usr/local/share/repose/patches/mesa-gfxstream-buffer-view-lru.patch; \
     fi && rm -f /tmp/build-virtgpu-arm64.sh /tmp/build-mesa-gfxstream-arm64.sh
 COPY scripts/configure.sh scripts/agent-files.sh /tmp/
 RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh /tmp/agent-files.sh

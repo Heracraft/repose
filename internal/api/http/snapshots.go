@@ -43,7 +43,8 @@ func (s *Server) listAllSnapshots(w http.ResponseWriter, r *http.Request) error 
 	}
 	rows, err := s.d.Pool.Query(r.Context(), `
 		select sn.id, sn.project_id, p.slug, p.destroyed_at is not null as project_destroyed,
-		       sn.taken_at, sn.bytes, sn.reason, sn.expires_at, sn.gone_with_host
+		       sn.taken_at, sn.bytes, sn.reason, sn.expires_at, sn.gone_with_host,
+		       sn.format, sn.uploaded_bytes
 		from snapshots sn join projects p on p.id = sn.project_id
 		where p.user_id = $1 and sn.deleted_at is null
 		  and ($2::uuid is null or (sn.taken_at, sn.id) < (select b.taken_at, b.id from snapshots b join projects bp on bp.id = b.project_id where b.id = $2 and bp.user_id = $1))
@@ -56,21 +57,29 @@ func (s *Server) listAllSnapshots(w http.ResponseWriter, r *http.Request) error 
 	out := make([]map[string]any, 0, limit)
 	for rows.Next() {
 		var (
-			id, projectID uuid.UUID
-			slug, reason  string
-			destroyed     bool
-			takenAt       time.Time
-			bytes         int64
-			expiresAt     *time.Time
-			gone          *string
+			id, projectID        uuid.UUID
+			slug, reason, format string
+			destroyed            bool
+			takenAt              time.Time
+			bytes                int64
+			expiresAt            *time.Time
+			gone                 *string
+			uploadedBytes        *int64
 		)
-		if err := rows.Scan(&id, &projectID, &slug, &destroyed, &takenAt, &bytes, &reason, &expiresAt, &gone); err != nil {
+		if err := rows.Scan(&id, &projectID, &slug, &destroyed, &takenAt, &bytes, &reason, &expiresAt, &gone, &format, &uploadedBytes); err != nil {
 			return err
 		}
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"id": id, "project_id": projectID, "project": slug, "project_destroyed": destroyed,
 			"created_at": takenAt, "bytes": bytes, "reason": reason, "expires_at": expiresAt, "gone_with_host": gone,
-		})
+		}
+		if format != "" {
+			item["format"] = format
+		}
+		if uploadedBytes != nil {
+			item["uploaded_bytes"] = *uploadedBytes
+		}
+		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -90,7 +99,14 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) error {
 	}
 	out := make([]map[string]any, 0, len(snaps))
 	for _, sn := range snaps {
-		out = append(out, map[string]any{"id": sn.ID, "created_at": sn.TakenAt, "bytes": sn.Bytes, "reason": sn.Reason, "expires_at": sn.ExpiresAt, "gone_with_host": sn.GoneWithHost})
+		item := map[string]any{"id": sn.ID, "created_at": sn.TakenAt, "bytes": sn.Bytes, "reason": sn.Reason, "expires_at": sn.ExpiresAt, "gone_with_host": sn.GoneWithHost}
+		if sn.Format != "" {
+			item["format"] = sn.Format
+		}
+		if sn.UploadedBytes != nil {
+			item["uploaded_bytes"] = *sn.UploadedBytes
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
@@ -148,12 +164,17 @@ func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request) error {
 	}
 	var body struct {
 		AsNewProject *string `json:"as_new_project"`
+		Host         *string `json:"host"`
 		Start        *bool   `json:"start"`
 	}
 	if r.ContentLength != 0 {
 		if err := decode(r, &body); err != nil {
 			return err
 		}
+	}
+	targetHostID, err := s.createHostPin(ctx, u, body.Host, store.PlacementOwn)
+	if err != nil {
+		return err
 	}
 	// A token bound to one project makes no other: a copy is a new
 	// project, as POST /projects is (I-1318, ENG-284).
@@ -168,11 +189,15 @@ func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request) error {
 		req.Class = src.Class
 	}
 	if body.AsNewProject != nil {
-		// A snapshot kept on a host the account owns is copied there, and
-		// the copy counts nothing against the plan (I-1704).
-		own, err := s.hostOwnedBy(r.Context(), snap.HostID, u.ID)
-		if err != nil {
-			return err
+		// A snapshot kept on a host the account owns (or in the account's
+		// BYO S3 store, I-3048) is copied to an owned host, and the copy
+		// counts nothing against the plan (I-1704).
+		own := snap.SnapshotStoreID != nil
+		if !own {
+			own, err = s.hostOwnedBy(r.Context(), snap.HostID, u.ID)
+			if err != nil {
+				return err
+			}
 		}
 		req.Disk, req.AddHeldBytes, req.VolumeBytes = true, src.HeldBytes(), src.VolumeBytes
 		req.Project, req.OwnHost = uuid.Nil, own
@@ -190,7 +215,7 @@ func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if body.AsNewProject != nil {
-		target, id, err := s.restoreAsNew(ctx, u, src, snap, *body.AsNewProject, start)
+		target, id, err := s.restoreAsNew(ctx, u, src, snap, *body.AsNewProject, start, targetHostID)
 		if err != nil {
 			return err
 		}
@@ -212,7 +237,11 @@ func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	tid := target.ID
-	id, err := s.enqueue(ctx, ops.NewOp{Kind: ops.KindRestore, ProjectID: &tid, SnapshotID: &sid, Params: map[string]any{"start": start}, Phases: ops.PlanRestore(target, hasClosure, start)}, false)
+	opParams := map[string]any{"start": start}
+	if targetHostID != uuid.Nil {
+		opParams["to_host_id"] = targetHostID.String()
+	}
+	id, err := s.enqueue(ctx, ops.NewOp{Kind: ops.KindRestore, ProjectID: &tid, SnapshotID: &sid, Params: opParams, Phases: ops.PlanRestore(target, hasClosure, start)}, false)
 	if err != nil {
 		return err
 	}

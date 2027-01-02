@@ -29,6 +29,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/gcroot"
 	"github.com/heracraft/repose/internal/hostd/hostinfo"
+	"github.com/heracraft/repose/internal/hostd/localedge"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/metrics"
 	"github.com/heracraft/repose/internal/hostd/mount"
@@ -398,6 +399,9 @@ type Config struct {
 	// HostSharePorts is the opt-in Mac host-localhost port allowlist
 	// pushed to guestd via SetHostPorts (DECISIONS I-2810).
 	HostSharePorts []*guestdv1.HostPort
+	// LocalUserCAPub is hostd's local Guest CA public key line on owned hosts,
+	// appended as a second line to /run/repose/user_ca.pub (DECISIONS I-3041).
+	LocalUserCAPub string
 }
 
 // Defaults fills documented values into zero fields.
@@ -550,6 +554,9 @@ type Deps struct {
 	// Voice supervises the opt-in pinned headless Hex speech-to-text sidecar
 	// on an owned GPU host (DECISIONS I-2819); nil elsewhere.
 	Voice *voice.Manager
+	// SyncLocalEdge applies SyncLocalEdge commands from api to hostd's local
+	// SSH edge listener (DECISIONS I-3041). Nil when local edge is disabled.
+	SyncLocalEdge func(*hostdv1.SyncLocalEdge) error
 	State    *state.DB
 	LVM      lvm.LVM
 	Mount    mount.Mounter
@@ -581,7 +588,17 @@ type Deps struct {
 	LayerKeys []string
 	Blob      snapshot.Blob
 	Stream    snapshot.Streamer
-	Emit      Emitter
+	// Chunked enables block-level incremental chunked snapshots when non-nil
+	// (DECISIONS I-3046). Wired on --blob-api / PresignedBlob hosts; nil keeps
+	// legacy Stream/FileBlob behavior unchanged.
+	Chunked *snapshot.ChunkedPipeline
+	// RemoteBlob and RemoteChunked are the PresignSnapshot-backed remote store
+	// and incremental chunked pipeline used on owned hosts when Snapshot,
+	// StopGuest, or Restore sets UseRemoteStore (DECISIONS I-3048), leaving
+	// Blob/Chunked for local snapshots on the host's own disk.
+	RemoteBlob    snapshot.Blob
+	RemoteChunked *snapshot.ChunkedPipeline
+	Emit          Emitter
 	Metrics   *metrics.M
 	Log       *slog.Logger
 	// MemPressure is macOS's memory pressure level, the bytes it has
@@ -785,6 +802,8 @@ type Manager struct {
 	// refuse a guest the api has work for (I-818).
 	inflightTarget map[string]string
 	secrets        map[string][]*guestdv1.Secret
+	localSessions  map[string]int
+	localCAPushed  map[string]bool
 	// triggers is each guest's set, as the last create, start or restore
 	// delivered it (DECISIONS I-1248). In memory only, as the secrets
 	// are: hostd keeps none of it on disk.
@@ -1551,11 +1570,21 @@ func (m *Manager) cacheSecrets(guestID string, secrets []*hostdv1.Secret, sshCAP
 		out = append(out, &guestdv1.Secret{Name: SecretHostCert, Value: hostCert})
 	}
 	if sshCAPub != "" {
-		out = append(out, &guestdv1.Secret{Name: SecretUserCA, Value: []byte(sshCAPub)})
+		caVal := sshCAPub
+		if m.cfg.LocalUserCAPub != "" {
+			caVal = localedge.AppendUserCA(sshCAPub, m.cfg.LocalUserCAPub)
+		}
+		out = append(out, &guestdv1.Secret{Name: SecretUserCA, Value: []byte(caVal)})
 	}
 	m.mu.Lock()
 	if len(out) > 0 {
 		m.secrets[guestID] = out
+		if sshCAPub != "" && m.cfg.LocalUserCAPub != "" {
+			if m.localCAPushed == nil {
+				m.localCAPushed = make(map[string]bool)
+			}
+			m.localCAPushed[guestID] = true
+		}
 	}
 	m.mu.Unlock()
 	return nil
@@ -1725,6 +1754,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:
 		return "FreezeGuest"
+	case *hostdv1.Command_SyncLocalEdge:
+		return "SyncLocalEdge"
 	}
 	return ""
 }
@@ -1832,7 +1863,7 @@ func (m *Manager) Dispatch(cmd *hostdv1.Command) {
 	// handing out burst for the length of that build (I-1128). Voice
 	// commands run in their own lane with no op slot so dictation never
 	// waits behind builds or blocks host commands (I-2822).
-	m.enqueue(key, job{cmd: cmd, noSlot: kind == "WakeGuest" || kind == "SetBurst" || voiceCmd})
+	m.enqueue(key, job{cmd: cmd, noSlot: kind == "WakeGuest" || kind == "SetBurst" || kind == "SyncLocalEdge" || voiceCmd})
 }
 
 // admit records the command. It returns a stored result for a repeat, or
@@ -2170,6 +2201,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_TriggerRun{TriggerRun: r} })
 	case *hostdv1.Command_WriteTriggerPrompt:
 		return payloadOrErr(id, m.writeTriggerPrompt(ctx, c.WriteTriggerPrompt), nil)
+	case *hostdv1.Command_SyncLocalEdge:
+		return payloadOrErr(id, m.syncLocalEdge(c.SyncLocalEdge), nil)
 	}
 	return errResult(id, errf(CodeInvalidArgument, "unknown command"))
 }

@@ -276,7 +276,7 @@
 					onclick={quoteSelection}
 				>
 					<Icons name="message" size={12} />
-					<span>Quote<span class="fcv-quote-range"> {activeRangeLabel}</span></span>
+					<span>Quote</span>
 				</button>
 				<button
 					type="button"
@@ -762,9 +762,6 @@
 	}
 
 	@media (max-width: 480px) {
-		.fcv-quote-range {
-			display: none;
-		}
 		.fcv-line,
 		.fcv-diff-code {
 			tab-size: 2;

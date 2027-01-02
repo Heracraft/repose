@@ -858,9 +858,9 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 		if !dec.Allow {
 			return map[string]any{"decision": "decline"}
 		}
-		if dec.AllowSession {
-			return map[string]any{"decision": "acceptForSession"}
-		}
+		// Always accept once into Codex and let ThreadRunner.sessionAllowedTools
+		// enforce AllowSession so revoking session allowances on mode tightening
+		// immediately re-engages approval prompts (I-3050).
 		return map[string]any{"decision": "accept"}
 
 	case "item/fileChange/requestApproval", "applyPatchApproval":
@@ -895,9 +895,9 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 		if !dec.Allow {
 			return map[string]any{"decision": "decline"}
 		}
-		if dec.AllowSession {
-			return map[string]any{"decision": "acceptForSession"}
-		}
+		// Always accept once into Codex and let ThreadRunner.sessionAllowedTools
+		// enforce AllowSession so revoking session allowances on mode tightening
+		// immediately re-engages approval prompts (I-3050).
 		return map[string]any{"decision": "accept"}
 
 	case "item/permissions/requestApproval":

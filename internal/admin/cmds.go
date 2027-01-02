@@ -198,10 +198,12 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 			return err
 		}
 		if h.OwnerAccountID != nil {
-			// A host an account owns kept its snapshots on its own disk,
+			// A host an account owns kept its local snapshots on its own disk,
 			// which went with it, as removing it marks them (I-1542).
+			// Snapshots stored in a BYO S3 bucket survive host loss intact
+			// (DECISIONS I-3048).
 			if _, err := e.pool.Exec(ctx, `update snapshots set gone_with_host = $2
-				where host_id = $1 and gone_with_host is null and deleted_at is null`, h.ID, h.Name); err != nil {
+				where host_id = $1 and snapshot_store_id is null and gone_with_host is null and deleted_at is null`, h.ID, h.Name); err != nil {
 				return err
 			}
 		}

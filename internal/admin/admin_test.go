@@ -513,6 +513,53 @@ func TestFindHostResolvesAnOwnedHostByName(t *testing.T) {
 	}
 }
 
+func TestHostsMarkLostPreservesBYOSnapshots(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	ctx := h.Ctx
+	u := h.NewUser("byo-admin-u")
+
+	storeID := store.NewID()
+	if _, err := h.Pool.Exec(ctx, `insert into snapshot_stores (id, account_id, bucket, region, access_key_ciphertext, secret_key_ciphertext, wrapped_dek, dek_version, access_key_hint)
+		values ($1, $2, 'adm-bkt', 'us-east-1', '\x01', '\x02', '\x03', 'v1', '...ABCD')`, storeID, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	hostID := store.NewID()
+	if _, err := h.Pool.Exec(ctx, "insert into hosts (id, name, provider, state, owner_account_id, snapshot_store_id) values ($1, 'mac-byo-lost', 'mac', 'unreachable', $2, $3)",
+		hostID, u.ID, storeID); err != nil {
+		t.Fatal(err)
+	}
+	pid := store.NewID()
+	if _, err := h.Pool.Exec(ctx, "insert into projects (id, user_id, name, slug, class, state, volume_bytes, host_id) values ($1, $2, 'proj-lost', 'proj-lost', 'small', 'running', 10737418240, $3)",
+		pid, u.ID, hostID); err != nil {
+		t.Fatal(err)
+	}
+	localSnapID := store.NewID()
+	byoSnapID := store.NewID()
+	if _, err := h.Pool.Exec(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at, snapshot_store_id, storage_backend) values
+		($1, $3, $4, 'u/p/local-lost.img.zst', 100, 'manual', now(), null, null),
+		($2, $3, $4, 'u/p/byo-lost.img.zst', 100, 'manual', now(), $5, 'byo_s3')`,
+		localSnapID, byoSnapID, pid, hostID, storeID); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run(t, e, "hosts", "mark-lost", "mac-byo-lost")
+	if err != nil {
+		t.Fatalf("hosts mark-lost: %s %v", out, err)
+	}
+	if !strings.Contains(out, "restore with:") {
+		t.Fatalf("expected mark-lost output to recognize surviving BYO snapshot, got: %s", out)
+	}
+	var localGone, byoGone *string
+	if err := h.Pool.QueryRow(ctx, "select gone_with_host from snapshots where id = $1", localSnapID).Scan(&localGone); err != nil || localGone == nil || *localGone != "mac-byo-lost" {
+		t.Fatalf("local snapshot gone_with_host = %v %v, want mac-byo-lost", localGone, err)
+	}
+	if err := h.Pool.QueryRow(ctx, "select gone_with_host from snapshots where id = $1", byoSnapID).Scan(&byoGone); err != nil || byoGone != nil {
+		t.Fatalf("BYO snapshot gone_with_host = %v %v, want nil", byoGone, err)
+	}
+}
+
 // TestHostsAddForAnOwnerPrintsTheJoinBundle is ENG-35: a host added on an
 // account's behalf joins the way the account's own `POST /hosts` makes it
 // join, over the hub (I-1380), so the operator gets what `repose host add

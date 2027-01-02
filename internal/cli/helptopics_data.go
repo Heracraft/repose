@@ -22,6 +22,7 @@ var envTopic = []topicRow{
 	{[]string{"`REPOSE_TIMING=1`"}, "Print how long each step of `run` and `attach` took."},
 	{[]string{"`REPOSE_NO_SPINNER=1`"}, "One line per step instead of a progress line. `TERM=dumb` does the same. Questions are still asked."},
 	{[]string{"`REPOSE_NO_FASTPATH=1`"}, "Check with the server before every connection instead of reusing the last one. Slower; for when a connection keeps failing."},
+	{[]string{"`REPOSE_SSH_DIRECT=off`"}, "Skip direct LAN and VPN probing for your own hosts and connect through `ssh.repose.run`."},
 	{[]string{"`REPOSE_NO_BROWSER=1`"}, "Never open a browser, even with `repose login --browser` or for a link the machine opens while you're attached."},
 	{[]string{"`REPOSE_NO_INPUT_PROXY=1`"}, "Don't copy dropped files or pasted images to the machine; `run` and `attach` hand the terminal straight to `ssh`. `REPOSE_INPUT_PROXY=0` is its old name."},
 	{[]string{"`REPOSE_NO_CLIPBOARD_PATH=1`"}, "On macOS, leave the clipboard alone while you are attached, so `Cmd+V` with only an image on it pastes nothing; `Ctrl+V` still pastes the image. `REPOSE_CLIPBOARD_PATH=0` is its old name."},

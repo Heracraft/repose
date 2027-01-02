@@ -1,4 +1,7 @@
+{{define "preheader"}}{{if and (.P.Has "from_plan") (.P.Has "to_plan")}}Changed from {{.P.Plan "from_plan"}} to {{.P.Plan "to_plan"}}.{{else}}Your plan changed.{{end}}{{end}}
 {{define "heading"}}Your plan is {{if .P.Has "to_plan"}}{{.P.Plan "to_plan"}}{{else}}changing{{end}}{{end}}
-{{define "body"}}{{if and (.P.Has "from_plan") (.P.Has "to_plan")}}Your plan changes from {{.P.Plan "from_plan"}} to {{.P.Plan "to_plan"}}{{else}}Your plan changes{{end}}{{if .P.Has "effective_at"}} on {{.P.Date "effective_at"}}{{end}}. An upgrade takes effect at once and the difference is prorated. A downgrade takes effect at the next renewal.{{end}}
-{{define "link_label"}}Your plan{{end}}
-{{define "link_url"}}{{.Billing}}{{end}}
+{{define "body"}}{{if and (.P.Has "from_plan") (.P.Has "to_plan")}}Your plan changes from {{.P.Plan "from_plan"}} to {{.P.Plan "to_plan"}}{{else}}Your plan changes{{end}}{{if .P.Has "effective_at"}} on {{.P.Date "effective_at"}}{{end}}. Upgrades take effect now with prorated billing, and downgrades take effect at your next renewal.{{end}}
+{{define "link_label"}}Open Workspace{{end}}
+{{define "link_url"}}{{.Workspace}}{{end}}
+{{define "quiet_label"}}View billing{{end}}
+{{define "quiet_url"}}{{.Billing}}{{end}}

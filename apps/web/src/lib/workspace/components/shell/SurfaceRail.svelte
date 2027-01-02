@@ -9,6 +9,7 @@
 -->
 <script lang="ts">
 	import { preloadNoVNC } from '$lib/workspace/api';
+	import { deskSession } from '$lib/workspace/deskSession.svelte';
 	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
@@ -49,7 +50,19 @@
 
 	let terminalsRunning = $derived(resting ? 0 : terminalPanel.runningCount);
 
+	// What the shown thread's agent put beside it, by the surface it opens in. A click on that
+	// surface opens it; until then it is a count and nothing moves.
+	let stagedFiles = $derived(deskSession.unseen('file').length);
+	let stagedPorts = $derived(deskSession.unseen('port').length);
+	let stagedThreads = $derived(deskSession.unseen('thread'));
+	let stagedCommits = $derived(deskSession.unseen('commit'));
+
+	function fromAgent(n: number): string {
+		return `${n} from the agent`;
+	}
+
 	function togglePreview(): void {
+		if (deskSession.openStaged('port')) return;
 		if (mode === 'preview') workspaceStore.inspectorMode = null;
 		else workspaceStore.openInspector('preview');
 	}
@@ -64,6 +77,7 @@
 	}
 
 	function toggleFiles(): void {
+		if (deskSession.openStaged('file')) return;
 		if (mode === 'file') {
 			workspaceStore.inspectorMode = null;
 		} else if (workspaceStore.openFileTabs.length === 0) {
@@ -83,8 +97,14 @@
 	let hushed = $state<string | null>(null);
 
 	function toggleSide(): void {
+		if (deskSession.openStaged('thread')) return;
 		if (mode === 'thread') workspaceStore.inspectorMode = null;
 		else workspaceStore.showSideThread();
+	}
+
+	function toggleCommit(): void {
+		if (deskSession.openStaged('commit')) return;
+		toggle('commit');
 	}
 
 	/** Every surface as a checked row: checked while it shows. A menu of checks draws no icons. */
@@ -108,7 +128,7 @@
 					'commit',
 					held.goalLead ? 'All changes' : `Commit ${held.sha.slice(0, 7)}`,
 					mode === 'commit',
-					() => toggle('commit')
+					toggleCommit
 				),
 			SEPARATOR,
 			row('terminal', 'Terminal', terminalPanel.open, () => terminalPanel.toggle(), shortcutPrefs.primaryCombo('terminal'))
@@ -145,6 +165,8 @@
 	run: () => void;
 	testid: string;
 	count?: number;
+	/** Things the thread's agent put here that you have not opened. */
+	staged?: number;
 	alert?: boolean;
 	detail?: string;
 	onPreload?: () => void;
@@ -171,7 +193,11 @@
 		}}
 	>
 		<Icons name={opts.icon} size={16} />
-		{#if opts.count}
+		{#if opts.staged}
+			<span class="sr-count sr-count--staged ws-tabular" data-testid={`${opts.testid}-staged`}>
+				{opts.staged > 9 ? '9+' : opts.staged}
+			</span>
+		{:else if opts.count}
 			<span class="sr-count ws-tabular">
 				{opts.count > 99 ? '99+' : opts.count}
 			</span>
@@ -201,7 +227,13 @@
 			run: togglePreview,
 			testid: 'surface-preview',
 			count: portsCount,
-			detail: portsCount > 0 ? `${portsCount} ${portsCount === 1 ? 'port' : 'ports'}` : undefined
+			staged: stagedPorts,
+			detail:
+				stagedPorts > 0
+					? fromAgent(stagedPorts)
+					: portsCount > 0
+						? `${portsCount} ${portsCount === 1 ? 'port' : 'ports'}`
+						: undefined
 		})}
 		{@render item({
 			icon: 'compass',
@@ -219,7 +251,9 @@
 			run: toggleFiles,
 			testid: 'surface-files',
 			count: fileCount,
-			detail: fileCount > 0 ? `${fileCount} open` : undefined
+			staged: stagedFiles,
+			detail:
+				stagedFiles > 0 ? fromAgent(stagedFiles) : fileCount > 0 ? `${fileCount} open` : undefined
 		})}
 		{@render item({
 			icon: 'cpu',
@@ -230,27 +264,34 @@
 			testid: 'surface-machine',
 			alert: machineAlert
 		})}
-		{#if side || commit}
+		{#if side || commit || stagedThreads.length > 0 || stagedCommits.length > 0}
 			<span class="sr-rule" aria-hidden="true"></span>
 		{/if}
-		{#if side}
+		{#if side || stagedThreads.length > 0}
 			{@render item({
 				icon: 'thread-side',
-				label: sideTitle,
+				label: side ? sideTitle : 'Threads',
 				on: mode === 'thread',
 				run: toggleSide,
 				testid: 'surface-thread',
-				detail: 'Side thread',
+				staged: stagedThreads.length,
+				detail: stagedThreads.length > 0 ? fromAgent(stagedThreads.length) : 'Side thread',
 				menu: { label: 'Side thread', build: sideThreadContextMenu }
 			})}
 		{/if}
-		{#if commit}
+		{#if commit || stagedCommits.length > 0}
 			{@render item({
 				icon: 'diff',
-				label: commit.goalLead ? 'All changes' : `Commit ${commit.sha.slice(0, 7)}`,
+				label: commit
+					? commit.goalLead
+						? 'All changes'
+						: `Commit ${commit.sha.slice(0, 7)}`
+					: `Commit ${stagedCommits[0]?.sha?.slice(0, 7) ?? ''}`,
 				on: mode === 'commit',
-				run: () => toggle('commit'),
-				testid: 'surface-commit'
+				run: toggleCommit,
+				testid: 'surface-commit',
+				staged: stagedCommits.length,
+				detail: stagedCommits.length > 0 ? fromAgent(stagedCommits.length) : undefined
 			})}
 		{/if}
 	</div>
@@ -358,6 +399,12 @@
 		font-weight: 600;
 		line-height: 1;
 		pointer-events: none;
+	}
+
+	/* From the thread's agent, not yet opened: the one count in ink. */
+	.sr-count--staged {
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 
 	.sr-dot {

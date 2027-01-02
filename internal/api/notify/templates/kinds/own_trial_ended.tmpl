@@ -1,6 +1,7 @@
-{{define "heading"}}Your Own hardware trial has ended{{end}}
-{{define "body"}}Your trial ended on {{.P.Date "ends_at"}}. {{if .P.Has "stopped"}}The machines that were running on your hosts were snapshotted and stopped. {{end}}Nothing is deleted: your hosts, machines and snapshots are where they were.
+{{define "preheader"}}Your trial ended on {{.P.Date "ends_at"}}. Your hosts and snapshots are intact.{{end}}
+{{define "heading"}}Your Own hardware trial ended{{end}}
+{{define "body"}}Your trial ended on {{.P.Date "ends_at"}}. {{if .P.Has "stopped"}}We snapshotted and stopped the machines running on your hosts. {{end}}We deleted nothing: your hosts, machines, and snapshots stay where you left them.
 
-{{.P.Plan "plan"}} is {{.P.Money "amount_cents"}} a month for any number of hosts. Choose it, then start your machines again.{{end}}
-{{define "link_label"}}Your plan{{end}}
+{{.P.Plan "plan"}} is {{.P.Money "amount_cents"}} a month for any number of hosts. Choose it, then start your machines again in Workspace or from your terminal.{{end}}
+{{define "link_label"}}Choose {{.P.Plan "plan"}}{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}

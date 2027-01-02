@@ -83,6 +83,7 @@ var goalValueFlags = map[string]bool{
 	"thread-id": true,
 	"proof":     true,
 	"note":      true,
+	"needs":     true,
 	"worker":    true,
 	"worker-id": true,
 	"wait-for":  true,

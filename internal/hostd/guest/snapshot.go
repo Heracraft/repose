@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -21,6 +22,19 @@ import (
 
 // FreezeWarnAfter is the freeze window that produces a warning.
 const FreezeWarnAfter = 2 * time.Second
+
+func (m *Manager) snapshotTargets(useRemote bool) (snapshot.Blob, *snapshot.ChunkedPipeline, *Error) {
+	if !useRemote {
+		return m.d.Blob, m.d.Chunked, nil
+	}
+	if m.d.RemoteBlob != nil {
+		return m.d.RemoteBlob, m.d.RemoteChunked, nil
+	}
+	if m.d.Blob != nil && !m.cfg.Owned {
+		return m.d.Blob, m.d.Chunked, nil
+	}
+	return nil, nil, errf(CodeInvalidArgument, "remote snapshot storage not configured on this host")
+}
 
 func (m *Manager) snapshotCmd(ctx context.Context, c *hostdv1.Snapshot) (*hostdv1.SnapshotResult, *Error) {
 	g, gerr := m.getGuest(c.GuestId)
@@ -34,7 +48,7 @@ func (m *Manager) snapshotCmd(ctx context.Context, c *hostdv1.Snapshot) (*hostdv
 	default:
 		return nil, errf(CodeInvalidArgument, "reason %q must be scheduled, stop or manual", c.Reason)
 	}
-	return m.snapshotGuest(ctx, g, c.Reason)
+	return m.snapshotGuest(ctx, g, c.Reason, c.PrevBlobPath, c.UseRemoteStore)
 }
 
 // BlobPath is <user_id>/<project_id>/<ts>.img.zst; a guest created without
@@ -58,12 +72,15 @@ func BlobPath(g *state.Guest, ts time.Time) string {
 
 // snapshotGuest freezes (when running), takes the LVM snapshot, thaws,
 // streams it to the store and removes the LVM snapshot whatever happened.
-func (m *Manager) snapshotGuest(ctx context.Context, g *state.Guest, reason string) (*hostdv1.SnapshotResult, *Error) {
+func (m *Manager) snapshotGuest(ctx context.Context, g *state.Guest, reason, prevBlobPath string, useRemote bool) (*hostdv1.SnapshotResult, *Error) {
+	if _, _, err := m.snapshotTargets(useRemote); err != nil {
+		return nil, err
+	}
 	t, err := m.takeSnapshot(ctx, g, reason)
 	if err != nil {
 		return nil, err
 	}
-	return m.uploadSnapshot(ctx, g, t)
+	return m.uploadSnapshot(ctx, g, t, prevBlobPath, useRemote)
 }
 
 // takenSnapshot is an LVM snapshot taken and not yet uploaded.
@@ -216,7 +233,8 @@ func snapshotLVErr(err error) *Error {
 // uploadSnapshot streams a taken snapshot to the store and removes the
 // LVM snapshot whatever happened. It reads only what takeSnapshot fixed,
 // so it may run while the guest stops (stopCmd) or keeps running.
-func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSnapshot) (*hostdv1.SnapshotResult, *Error) {
+func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSnapshot, prevBlobPath string, useRemote bool) (*hostdv1.SnapshotResult, *Error) {
+	blob, chunked, terr := m.snapshotTargets(useRemote)
 	kept := ""
 	defer func() {
 		if kept != "" {
@@ -229,12 +247,11 @@ func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSn
 		_ = m.d.LVM.RemoveVolume(context.Background(), t.lv) // always, even on upload failure; a leftover snapshot is found by reconcile
 		m.snapDone(t.lv)                                     // after the remove, so the sweep never races it
 	}()
+	if terr != nil {
+		return t.fail(terr)
+	}
 	if err := m.d.LVM.Activate(ctx, t.lv); err != nil {
 		return t.fail(lvmErr("lvchange -ay -K", err))
-	}
-	r, err := m.d.Stream.Read(ctx, m.d.LVM.DevPath(t.lv))
-	if err != nil {
-		return t.fail(errf(CodeInternal, "snapshot stream: %v", err))
 	}
 	blobPath := BlobPath(g, t.start)
 	meta := map[string]string{"guest_id": g.GuestID, "class": g.Class, "volume_bytes": fmt.Sprint(g.VolumeBytes), "reason": t.reason}
@@ -245,11 +262,96 @@ func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSn
 	if g.BaseVersion != "" {
 		meta["base_version"] = g.BaseVersion
 	}
+	if chunked != nil {
+		res, uerr := chunked.Upload(ctx, snapshot.ChunkedUploadParams{
+			Dev:          m.d.LVM.DevPath(t.lv),
+			BlobPath:     blobPath,
+			UserID:       g.UserID,
+			ProjectID:    g.ProjectID,
+			Reason:       t.reason,
+			PrevBlobPath: prevBlobPath,
+			Meta:         meta,
+		})
+		if uerr != nil {
+			return t.fail(errf(CodeInternal, "snapshot upload failed: %v", uerr))
+		}
+		if res.Unchanged {
+			if m.d.Metrics != nil {
+				m.d.Metrics.SnapshotDuration.WithLabelValues(t.reason, "ok").Observe(m.d.Now().Sub(t.start).Seconds())
+			}
+			t.log.Info("snapshot unchanged", "event", "snapshot_done", "unchanged", true,
+				"duration_ms", m.d.Now().Sub(t.start).Milliseconds(), "freeze_ms", t.freeze.Milliseconds(),
+				"format", res.Format, "used_bytes", res.UsedBytes, "volume_bytes", g.VolumeBytes)
+			m.emitEvent(&hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{
+				GuestId:     g.GuestID,
+				BaseVersion: g.BaseVersion,
+				Format:      res.Format,
+				Unchanged:   true,
+			}})
+			return &hostdv1.SnapshotResult{
+				BaseVersion: g.BaseVersion,
+				Format:      res.Format,
+				Unchanged:   true,
+			}, nil
+		}
+		packs := make([]*hostdv1.SnapshotPackInfo, len(res.Packs))
+		for i, p := range res.Packs {
+			packs[i] = &hostdv1.SnapshotPackInfo{
+				BlobPath: p.Path,
+				Bytes:    p.Bytes,
+				Sha256:   p.Sha256,
+			}
+		}
+		if m.d.Metrics != nil {
+			m.d.Metrics.SnapshotBytesTotal.Add(float64(res.UploadedBytes))
+			m.d.Metrics.SnapshotBytes.Set(float64(res.LogicalBytes))
+			m.d.Metrics.SnapshotDuration.WithLabelValues(t.reason, "ok").Observe(m.d.Now().Sub(t.start).Seconds())
+		}
+		t.log.Info("snapshot done", "event", "snapshot_done", "bytes", res.Bytes,
+			"uploaded_bytes", res.UploadedBytes, "logical_bytes", res.LogicalBytes,
+			"duration_ms", m.d.Now().Sub(t.start).Milliseconds(), "base_version", g.BaseVersion,
+			"freeze_ms", t.freeze.Milliseconds(), "format", res.Format, "raw_reason", res.RawReason,
+			"journal_replayed", res.JournalReplayed, "used_bytes", res.UsedBytes, "volume_bytes", g.VolumeBytes,
+			"new_chunks", res.NewChunks, "reused_chunks", res.ReusedChunks, "compacted_chunks", res.CompactedChunks,
+			"new_packs", res.NewPacks, "reused_packs", res.ReusedPacks)
+		if m.d.SnapshotClones && !useRemote {
+			kept = KeptCloneName(blobPath)
+		}
+		reportedBytes := res.LogicalBytes
+		if reportedBytes == 0 {
+			reportedBytes = res.Bytes
+		}
+		m.emitEvent(&hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{
+			GuestId:       g.GuestID,
+			BlobPath:      res.BlobPath,
+			Bytes:         reportedBytes,
+			Sha256:        res.Sha256,
+			BaseVersion:   g.BaseVersion,
+			Format:        res.Format,
+			UploadedBytes: res.UploadedBytes,
+			LogicalBytes:  res.LogicalBytes,
+			Packs:         packs,
+		}})
+		return &hostdv1.SnapshotResult{
+			BlobPath:      res.BlobPath,
+			Bytes:         reportedBytes,
+			Sha256:        res.Sha256,
+			BaseVersion:   g.BaseVersion,
+			Format:        res.Format,
+			UploadedBytes: res.UploadedBytes,
+			LogicalBytes:  res.LogicalBytes,
+			Packs:         packs,
+		}, nil
+	}
+	r, err := m.d.Stream.Read(ctx, m.d.LVM.DevPath(t.lv))
+	if err != nil {
+		return t.fail(errf(CodeInternal, "snapshot stream: %v", err))
+	}
 	// The digest of exactly the bytes handed to the store goes back to the
 	// api, which keeps it in Postgres; a restore checks the blob against
 	// it, so bytes changed in the store are never restored (I-462).
 	h := sha256.New()
-	n, uerr := m.d.Blob.Upload(ctx, blobPath, io.TeeReader(r, h), meta)
+	n, uerr := blob.Upload(ctx, blobPath, io.TeeReader(r, h), meta)
 	cerr := r.Close()
 	if uerr == nil && cerr != nil {
 		uerr = cerr
@@ -258,7 +360,7 @@ func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSn
 		return t.fail(errf(CodeInternal, "snapshot upload failed: %v", uerr))
 	}
 	// The store must hold what was sent before the api records it.
-	info, ok, serr := m.d.Blob.Stat(ctx, blobPath)
+	info, ok, serr := blob.Stat(ctx, blobPath)
 	if serr != nil {
 		return t.fail(errf(CodeInternal, "snapshot upload check: %v", serr))
 	}
@@ -289,7 +391,7 @@ func (m *Manager) uploadSnapshot(ctx context.Context, g *state.Guest, t *takenSn
 	t.log.Info("snapshot done", "event", "snapshot_done", "bytes", n, "duration_ms", m.d.Now().Sub(t.start).Milliseconds(), "base_version", g.BaseVersion,
 		"freeze_ms", t.freeze.Milliseconds(), "read_wait_ms", readWaitMs,
 		"format", format, "raw_reason", why, "journal_replayed", replayed, "used_bytes", used, "volume_bytes", g.VolumeBytes)
-	if m.d.SnapshotClones {
+	if m.d.SnapshotClones && !useRemote {
 		kept = KeptCloneName(blobPath)
 	}
 	m.emitEvent(&hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{GuestId: g.GuestID, BlobPath: blobPath, Bytes: n, Sha256: sum, BaseVersion: g.BaseVersion}})
@@ -323,11 +425,20 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 		}
 		return nil, errf(CodeAlreadyExists, "guest %s exists in state %s", c.GuestId, existing.State)
 	}
-	var src *state.Guest
+	var (
+		blob    snapshot.Blob
+		chunked *snapshot.ChunkedPipeline
+		src     *state.Guest
+	)
 	if clone != nil {
 		var e *Error
 		if src, e = m.cloneSource(c); e != nil {
 			return nil, e
+		}
+	} else {
+		var terr *Error
+		if blob, chunked, terr = m.snapshotTargets(c.UseRemoteStore); terr != nil {
+			return nil, terr
 		}
 	}
 	if err := m.capacityCheck(ctx, c.GuestId, c.Class, c.VolumeBytes, false); err != nil {
@@ -337,7 +448,7 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 	if clone == nil {
 		var ok bool
 		var err error
-		info, ok, err = m.d.Blob.Stat(ctx, c.BlobPath)
+		info, ok, err = blob.Stat(ctx, c.BlobPath)
 		if err != nil {
 			return nil, errf(CodeInternal, "blob: %v", err)
 		} else if !ok {
@@ -427,6 +538,10 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 			return fail(lvmErr("lvremove", err))
 		}
 	}
+	var kc string
+	if clone == nil && !c.UseRemoteStore {
+		kc = m.keptClone(ctx, c.BlobPath)
+	}
 	if clone != nil {
 		pointMs, cloneMs, e := m.cloneVolume(ctx, src, clone, vol, c.VolumeBytes)
 		if e != nil {
@@ -438,7 +553,7 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 		// source's would (I-701).
 		log.Info("restore done", "event", "restore_done", "source", "clone", "duration_ms", m.d.Now().Sub(start).Milliseconds(),
 			"point_ms", pointMs, "clone_ms", cloneMs, "volume_bytes", g.VolumeBytes)
-	} else if kc := m.keptClone(ctx, c.BlobPath); kc != "" {
+	} else if kc != "" {
 		// The snapshot's own frozen volume, kept beside its stream on a
 		// host whose volumes are APFS files (SnapshotClones): a clone of
 		// it takes no time and no space, where the stream wrote every
@@ -475,16 +590,48 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 		// fail with.
 		feed := &pipeFeed{w: pw, keepOn: want != ""}
 		go func() {
-			err := m.d.Blob.Download(ctx, c.BlobPath, info.Version, io.MultiWriter(&downloaded, wh, feed))
+			err := blob.Download(ctx, c.BlobPath, info.Version, io.MultiWriter(&downloaded, wh, feed))
 			_ = pw.CloseWithError(err) // the reader sees err; CloseWithError itself cannot fail
 			dlErr <- err
 		}()
-		werr := m.d.Stream.Write(ctx, m.d.LVM.DevPath(vol), pr)
-		_ = pr.Close() // stops the feed if it is still going; the error is the download's
-		if err := <-dlErr; err != nil {
-			return fail(errf(CodeInternal, "snapshot download failed: %v", err))
+		var (
+			dlOnce   sync.Once
+			dlResult error
+		)
+		finishDownload := func() (error, bool) {
+			dlOnce.Do(func() {
+				_ = pr.Close() // stops the feed if it is still going; the error is the download's
+				dlResult = <-dlErr
+			})
+			if dlResult != nil {
+				return dlResult, false
+			}
+			if want != "" && hex.EncodeToString(wh.Sum(nil)) != want {
+				return nil, true
+			}
+			return nil, false
 		}
-		if want != "" && hex.EncodeToString(wh.Sum(nil)) != want {
+		var werr error
+		if chunked != nil {
+			verifyManifest := func() error {
+				err, mismatch := finishDownload()
+				if err != nil {
+					return fmt.Errorf("snapshot download failed: %w", err)
+				}
+				if mismatch {
+					return snapshot.ErrChecksumMismatch
+				}
+				return nil
+			}
+			werr = chunked.RestoreStream(ctx, m.d.LVM.DevPath(vol), c.BlobPath, c.UserId, pr, verifyManifest)
+		} else {
+			werr = m.d.Stream.Write(ctx, m.d.LVM.DevPath(vol), pr)
+		}
+		dlErrVal, mismatch := finishDownload()
+		if dlErrVal != nil {
+			return fail(errf(CodeInternal, "snapshot download failed: %v", dlErrVal))
+		}
+		if mismatch || errors.Is(werr, snapshot.ErrChecksumMismatch) {
 			return fail(checksumMismatch(log))
 		}
 		if werr != nil {

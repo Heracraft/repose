@@ -568,7 +568,7 @@ func (r *ThreadRunner) GetGoalLive(machine, lead string) (Goal, GoalLiveInfo, er
 		if td := r.managed[k]; td != nil {
 			item.QueuedCount = len(td.Queue)
 			for _, ap := range td.PendingApprovals {
-				if ap.Status == "pending" {
+				if ap.Status == "pending" && !ap.ParentManaged {
 					item.PendingApprovals++
 				}
 			}
@@ -784,7 +784,7 @@ func (r *ThreadRunner) EditGoal(machine, lead, text string) (Goal, error) {
 			k := threadKey(machine, lead)
 			sum, ok := r.summaryLocked(k)
 			td := r.managed[k]
-			pendingApproval := td != nil && hasPendingApprovalLocked(td)
+			pendingApproval := td != nil && hasHumanPendingApprovalLocked(td)
 			if ok && !sum.Settled && r.active[k] == nil && sum.Status != "working" && sum.Status != "needs_you" &&
 				!sum.WaitingBackground && sum.Hold == nil && sum.GoalHold == "" && !pendingApproval &&
 				r.goalGateLocked(&sum) == "" {
@@ -1390,7 +1390,7 @@ func (r *ThreadRunner) SettleGoalWorker(ctx context.Context, machine, lead, work
 	}
 	td := r.managed[wk]
 	working := r.active[wk] != nil || sum.Status == "working" || sum.WaitingBackground
-	needsYou := sum.Status == "needs_you" || (td != nil && hasPendingApprovalLocked(td))
+	needsYou := sum.Status == "needs_you" || (td != nil && hasHumanPendingApprovalLocked(td))
 	hasQueue := td != nil && len(td.Queue) > 0
 	alreadySettled := sum.Settled
 	g := cloneGoal(&rec.Goal)

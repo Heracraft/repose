@@ -65,6 +65,8 @@
 		type SubthreadPartition
 	} from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { deskTabs } from '$lib/workspace/deskTabs.svelte';
+	import { lineRestatesTitle } from '$lib/workspace/tabLabel';
 	import { goalProgress } from '$lib/workspace/goals';
 	import { finishedGoalGroupIds, goalForGroup } from '$lib/workspace/sidebarOrg';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
@@ -426,24 +428,46 @@
 		const attn = resolveCollapsedAttention(children, statusCtx)?.kind;
 		return attn === 'approval' || attn === 'input' || attn === 'failed';
 	}
+	// Open: the tabs you kept, in their order. On a phone the inbox is the tab bar, so a detail
+	// view gains no row. A thread has one row: one that waits is in Needs you, and an open one
+	// is in Open and in no shelf below it.
+	let openTabs = $derived.by(() => {
+		const inScope: Record<string, ThreadSummary> = {};
+		for (const t of listThreads) inScope[threadKeyOf(t)] = t;
+		const out: { thread: ThreadSummary }[] = [];
+		for (const tab of deskTabs.kept) {
+			const thread = inScope[makeThreadKey(tab.machine, tab.threadId)];
+			if (!thread || thread.settled) continue;
+			out.push({ thread });
+		}
+		return out;
+	});
 	let shelves = $derived.by(() => {
 		const needs: ThreadSummary[] = [];
+		const open: Record<string, true> = {};
+		for (const entry of openTabs) open[threadKeyOf(entry.thread)] = true;
 		const keep = (list: ThreadSummary[]): ThreadSummary[] =>
 			list.filter((t) => {
-				if (!needsPerson(t)) return true;
+				if (!needsPerson(t)) return !open[threadKeyOf(t)];
 				needs.push(t);
 				return false;
 			});
 		const unread = keep(inboxShelves.unread);
 		const pinned = keep(inboxShelves.pinned);
+		const below = (list: ThreadSummary[]) => list.filter((t) => !open[threadKeyOf(t)]);
 		return {
 			needs,
 			pinned,
-			working: inboxShelves.working,
+			working: below(inboxShelves.working),
 			unread,
-			idle: inboxShelves.idle,
+			idle: below(inboxShelves.idle),
 			settled: inboxShelves.settled
 		};
+	});
+	let openShelf = $derived.by(() => {
+		const waiting: Record<string, true> = {};
+		for (const t of shelves.needs) waiting[threadKeyOf(t)] = true;
+		return openTabs.filter((entry) => !waiting[threadKeyOf(entry.thread)]);
 	});
 	let waitingGoals = $derived(activeMobileGoals.filter((item) => item.state.attention).length);
 	let narrowed = $derived(scope.kind !== 'all');
@@ -458,7 +482,7 @@
 				: []
 	);
 	let approvalsElsewhere = $derived(orphanApprovals.length - cardApprovals.length);
-	let idlePage = $derived(paginateThreads(inboxShelves.idle, idleLimit));
+	let idlePage = $derived(paginateThreads(shelves.idle, idleLimit));
 	let settledPage = $derived(paginateThreads(inboxShelves.settled, settledLimit));
 	// A machine name on a row is news only when threads live on more than one machine.
 	let multiMachine = $derived(new Set(workspaceStore.threads.map((t) => t.machine)).size > 1);
@@ -479,6 +503,7 @@
 		for (const t of bulkSelectable) allowed[threadKeyOf(t)] = true;
 		const rows = [
 			...shelves.needs,
+			...openShelf.map((entry) => entry.thread),
 			...shelves.pinned,
 			...shelves.working,
 			...shelves.unread,
@@ -1055,7 +1080,13 @@
 
 {#snippet mobThreadRow(
 	thread: ThreadSummary,
-	opts: { indent?: boolean; showMachine?: boolean; underPinnedHeader?: boolean }
+	opts: {
+		indent?: boolean;
+		showMachine?: boolean;
+		underPinnedHeader?: boolean;
+		/** In Open: the thread's one line on where it stands, when no status line has the place. */
+		standing?: boolean;
+	}
 )}
 	{@const key = threadKeyOf(thread)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
@@ -1076,6 +1107,13 @@
 	{@const promotedBySubagent =
 		subShowTray && rawThread?.status !== 'working' && thread.status === 'working'}
 	{@const displayDetail = promotedBySubagent ? '' : detail}
+	{@const standing =
+		opts.standing &&
+		!displayDetail &&
+		thread.status !== 'working' &&
+		!lineRestatesTitle(thread.handoff?.line ?? '', thread.title ?? '')
+			? (thread.handoff?.line ?? '')
+			: ''}
 	<div class="mob-thread-group">
 		<div
 			class="mob-row-wrap"
@@ -1123,11 +1161,15 @@
 					<span class="mob-row-sub">
 						<span class="ws-bulk-reason" data-testid="ws-bulk-reason">{bulkReason}</span>
 					</span>
-				{:else if machineTag || branch || displayDetail}
+				{:else if machineTag || branch || displayDetail || standing}
 					<!-- Status first: it is the part that changes, so the branch is the part that clips. -->
 					<span class="mob-row-sub">
 						{#if displayDetail}
 							<span class="mob-row-detail">{displayDetail}</span>
+						{:else if standing}
+							<span class="mob-row-detail" data-testid="mob-open-line">
+								{thread.outcome === 'failed' ? 'Last command failed · ' : ''}{standing}
+							</span>
 						{/if}
 						{#if machineTag}
 							<span class="mob-machine-tag">
@@ -1349,6 +1391,22 @@
 					{/if}
 				</section>
 			{/if}
+			{#if openShelf.length > 0}
+				<section class="mob-section" aria-label="Kept open" data-testid="mob-open">
+					<div class="mob-sec-head mob-sec-head--flush">
+						<span class="mob-sec-label">Kept open</span>
+						<span class="mob-sec-count ws-tabular">{openShelf.length}</span>
+					</div>
+					<div class="mob-list">
+						{#each openShelf as entry (threadKeyOf(entry.thread))}
+							{@render mobThreadRow(entry.thread, {
+								showMachine: true,
+								standing: true
+							})}
+						{/each}
+					</div>
+				</section>
+			{/if}
 			{#if approvalsElsewhere > 0}
 				<button
 					type="button"
@@ -1396,8 +1454,8 @@
 				{#if shelves.unread.length > 0}
 					{@render threadShelf('Unread', shelves.unread, shelves.unread.length)}
 				{/if}
-				{#if inboxShelves.idle.length > 0}
-					{@render threadShelf('Idle', idlePage.visible, inboxShelves.idle.length)}
+				{#if shelves.idle.length > 0}
+					{@render threadShelf('Idle', idlePage.visible, shelves.idle.length)}
 					{#if idlePage.remaining > 0}
 						<button
 							type="button"
@@ -1938,6 +1996,21 @@
 							<Icons name="edit" size={15} />
 							<span>Rename</span>
 						</button>
+						{#if deskTabs.find(actionThread.machine, actionThread.id)?.kept}
+							<!-- A list's word for closing a tab. It stops nothing, so it stands with Rename, far from Delete. -->
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								data-testid="mob-remove-from-open"
+								onclick={() => {
+									deskTabs.close(actionThread.machine, actionThread.id);
+									closeActionSheet();
+								}}
+							>
+								<Icons name="x" size={15} />
+								<span>Remove from Kept open</span>
+							</button>
+						{/if}
 
 						{#if !isSubagentSheet}
 							<div class="mob-sheet-div"></div>
@@ -2042,7 +2115,7 @@
 								<Icons name="flag" size={15} />
 								<span>Open goal</span>
 							</button>
-						{:else if workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)}
+						{:else if canStartGoal}
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"

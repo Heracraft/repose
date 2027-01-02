@@ -532,16 +532,16 @@ test.describe('Workspace thaw-on-type and queued thaw-on-send UX (I-2764)', () =
 				w.__restartObs = obs;
 			});
 
-			// Pick frozen `staging` via the machine dropdown/sheet WITHOUT clicking Thaw.
-			const switcherBtn = page
-				.locator('button.machine-pill[title="Switch machine"], button[aria-label^="Switch machine"]')
-				.first();
-			await expect(switcherBtn).toBeVisible();
-			await switcherBtn.click();
-
-			const stagingOpt = page.locator('[role="menuitemradio"]', { hasText: 'staging' }).first();
-			await expect(stagingOpt).toBeVisible();
-			await stagingOpt.click();
+			// Pick frozen `staging` WITHOUT clicking Thaw: from the palette on desktop, whose header
+			// has no machine dropdown (I-2769), and from the phone header's sheet.
+			if (vp.width < 768) {
+				await page.locator('button[aria-label^="Switch machine"]').first().click();
+				await page.locator('[role="menuitemradio"]', { hasText: 'staging' }).first().click();
+			} else {
+				await page.keyboard.press('Control+k');
+				await page.locator('input[aria-label="Search workspace"]').fill('staging');
+				await page.locator('.ws-palette-row', { hasText: /^\s*staging/ }).first().click();
+			}
 
 			await page.waitForTimeout(150);
 			expect(harness.getWakeCount()).toBe(0);

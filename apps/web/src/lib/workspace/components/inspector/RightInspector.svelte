@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { MediaQuery } from 'svelte/reactivity';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import DeskBenchBar from './DeskBenchBar.svelte';
 	import FileInspector from './FileInspector.svelte';
 	import { getGitCommitShow, getGoalChanges } from '$lib/workspace/api';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
@@ -118,6 +119,9 @@
 				/>
 			{/if}
 		</div>
+		{#if !isMobile}
+			<DeskBenchBar />
+		{/if}
 	</aside>
 {/if}
 

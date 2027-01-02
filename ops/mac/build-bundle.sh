@@ -80,9 +80,11 @@ build() { # workdir dest
     strip -x "$w/bin/$b"
     codesign --force --sign - --identifier "run.repose.$b" "$w/bin/$b"
   done
-  # Optional Apple Silicon GPU passthrough dylibs (DECISIONS I-2808):
+  # Optional Apple Silicon GPU passthrough dylibs (DECISIONS I-2808, I-3044):
   # when REPOSE_MAC_GPU_LIBS_DIR provides libgfxstream_backend.dylib and
-  # libvulkan_kosmickrisp.dylib, copy and ad-hoc codesign them into lib/.
+  # libvulkan_kosmickrisp.dylib, copy and ad-hoc codesign them into lib/,
+  # along with optional companion dylibs (librepose-gfxseq.dylib,
+  # libSPIRV-Tools.dylib) when present.
   if [ -n "${REPOSE_MAC_GPU_LIBS_DIR:-}" ]; then
     mkdir -p "$w/lib"
     for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do
@@ -90,6 +92,13 @@ build() { # workdir dest
       cp "$REPOSE_MAC_GPU_LIBS_DIR/$lib" "$w/lib/$lib"
       chmod 0755 "$w/lib/$lib"
       codesign --force --sign - --identifier "run.repose.${lib%.dylib}" "$w/lib/$lib"
+    done
+    for lib in librepose-gfxseq.dylib libSPIRV-Tools.dylib; do
+      if [ -f "$REPOSE_MAC_GPU_LIBS_DIR/$lib" ]; then
+        cp "$REPOSE_MAC_GPU_LIBS_DIR/$lib" "$w/lib/$lib"
+        chmod 0755 "$w/lib/$lib"
+        codesign --force --sign - --identifier "run.repose.${lib%.dylib}" "$w/lib/$lib"
+      fi
     done
   fi
   "$w/bin/mke2fs" -V >/dev/null 2>&1

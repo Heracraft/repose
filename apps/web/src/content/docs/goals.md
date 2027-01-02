@@ -10,7 +10,7 @@ Give an agent a goal in [Workspace](/docs/workspace) and it leads the work: it w
 
 ## Start a goal
 
-Pick **New goal** from `+` in the rail's **Goals** section, from `…` at the top of the rail, from `⌘K`, or type `/new-goal` in the composer. Write what should get done and press **Start**.
+Pick **New goal** from `+` in the rail's **Goals** section, a machine's menu, `…`, `⌘K`, or `/new-goal` in the composer. With multiple machines, pick **Machine** at the top (frozen and paused machines wake on start). Write what should get done and press **Start**.
 
 Paste screenshots or drop files onto the prompt field. Open **+ Add context** to attach installed skills, repo files, prior threads, standing instructions shared with every worker, or an optional goal name.
 

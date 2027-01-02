@@ -489,7 +489,7 @@ func TestEnsureCertWritesTheGatewayTheAPINames(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if want := "@cert-authority " + c.knownName + ",10.64.* "; !strings.HasPrefix(string(known), want) {
+				if want := "@cert-authority " + c.knownName + ",10.64.*,*.host.repose "; !strings.HasPrefix(string(known), want) {
 					t.Fatalf("%s: known_hosts = %q, want it to start %q", when, known, want)
 				}
 				hosts, err := os.ReadFile(filepath.Join(sd, sshHostsName))

@@ -46,6 +46,13 @@ type extentJob struct {
 }
 
 func newExtentWriter(dev, direct *os.File) *extentWriter {
+	return newExtentWriterSize(dev, direct, extentChunk)
+}
+
+func newExtentWriterSize(dev, direct *os.File, bufSize int) *extentWriter {
+	if bufSize <= 0 {
+		bufSize = extentChunk
+	}
 	w := &extentWriter{dev: dev, direct: direct}
 	n := 1
 	if direct != nil {
@@ -53,7 +60,7 @@ func newExtentWriter(dev, direct *os.File) *extentWriter {
 	}
 	w.free = make(chan []byte, n)
 	for range n {
-		w.free <- alignedBuffer(extentChunk)
+		w.free <- alignedBuffer(bufSize)
 	}
 	if direct != nil {
 		w.jobs = make(chan extentJob, restoreWriters)

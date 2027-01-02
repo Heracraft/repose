@@ -173,6 +173,9 @@ type OwnedHost struct {
 	// Snapshots counts the live snapshots kept on the host's disk, which
 	// removing it deletes (I-1542).
 	Snapshots int `json:"snapshots"`
+	// HasRemoteStorage is true when the account configured BYO S3 off-host
+	// snapshot storage for owned hosts (I-3048).
+	HasRemoteStorage bool `json:"has_remote_storage,omitempty"`
 	// CanRestart is a host that parks its machines before a restart, so
 	// the dashboard offers Restart (I-1690).
 	CanRestart bool `json:"can_restart,omitempty"`
@@ -231,6 +234,20 @@ type ownedHostRec struct {
 	diskBytes, diskFree int64
 	// noHold is a host whose hostd does not name update_hold (I-2066).
 	noHold bool
+	// localAddrs are the private LAN/VPN ip:port endpoints reported by hostd (I-3041).
+	localAddrs []string
+}
+
+// SetOwnedHostLocalAddrs sets the local SSH edge addresses for the account's
+// live owned host named name (DECISIONS I-3041).
+func (f *Fake) SetOwnedHostLocalAddrs(name string, addrs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.Name == name && h.State != "retired" && h.State != "lost" {
+			h.localAddrs = append([]string(nil), addrs...)
+		}
+	}
 }
 
 // SetOwnedHostOldHostd makes the account's live host called name one
@@ -511,6 +528,7 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 			row.SnapshotAtRisk = h.snapshotAtRisk()
 		}
 		row.Snapshots = f.snapshotsOn(h.ID)
+		row.HasRemoteStorage = u.hostStorage != nil
 		if h.State == "ready" && !h.oldHostd {
 			// The api's hostRoom: a sharing host's free memory, and the
 			// I-1640 bound on a Mac.
@@ -1215,4 +1233,128 @@ func joinAnd(s []string) string {
 		return strings.Join(s, "")
 	}
 	return strings.Join(s[:len(s)-1], ", ") + " and " + s[len(s)-1]
+}
+
+// HostStorage is the JSON response of GET/PUT/DELETE /v1/hosts/storage (DECISIONS I-3048).
+type HostStorage struct {
+	Configured    bool       `json:"configured"`
+	Bucket        string     `json:"bucket,omitempty"`
+	Region        string     `json:"region,omitempty"`
+	Endpoint      string     `json:"endpoint,omitempty"`
+	Prefix        string     `json:"prefix,omitempty"`
+	DisableSSE    bool       `json:"disable_sse,omitempty"`
+	AccessKeyHint string     `json:"access_key_hint,omitempty"`
+	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
+}
+
+// SetHostStorageTestError makes POST /v1/hosts/storage/test fail with msg ("" restores success).
+func (f *Fake) SetHostStorageTestError(msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostStorageTestErr = msg
+}
+
+func maskAccessKey(id string) string {
+	if len(id) <= 4 {
+		return "..." + id
+	}
+	return "..." + id[len(id)-4:]
+}
+
+func (s *fakeHostStorage) response() HostStorage {
+	if s == nil {
+		return HostStorage{Configured: false}
+	}
+	t := s.UpdatedAt
+	return HostStorage{
+		Configured:    true,
+		Bucket:        s.Bucket,
+		Region:        s.Region,
+		Endpoint:      s.Endpoint,
+		Prefix:        s.Prefix,
+		DisableSSE:    s.DisableSSE,
+		AccessKeyHint: maskAccessKey(s.AccessKeyID),
+		UpdatedAt:     &t,
+	}
+}
+
+func (f *Fake) getHostStorage(w http.ResponseWriter, r *http.Request) *apiError {
+	u := userFrom(r)
+	writeJSON(w, 200, u.hostStorage.response())
+	return nil
+}
+
+func (f *Fake) putHostStorage(w http.ResponseWriter, r *http.Request) *apiError {
+	var body struct {
+		Bucket          string `json:"bucket"`
+		Region          string `json:"region"`
+		Endpoint        string `json:"endpoint"`
+		Prefix          string `json:"prefix"`
+		AccessKeyID     string `json:"access_key_id"`
+		SecretAccessKey string `json:"secret_access_key"`
+		DisableSSE      bool   `json:"disable_sse"`
+	}
+	if e := decodeBody(r, &body, false); e != nil {
+		return e
+	}
+	u := userFrom(r)
+	bucket := strings.TrimSpace(body.Bucket)
+	region := strings.TrimSpace(body.Region)
+	endpoint := strings.TrimSpace(body.Endpoint)
+	prefix := strings.TrimSpace(body.Prefix)
+	accessKeyID := strings.TrimSpace(body.AccessKeyID)
+	secretAccessKey := strings.TrimSpace(body.SecretAccessKey)
+
+	if bucket == "" {
+		return invalid("bucket is required").withDetail(map[string]any{"reason": "bucket"})
+	}
+	if region == "" {
+		return invalid("region is required").withDetail(map[string]any{"reason": "region"})
+	}
+	if endpoint != "" && !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
+		return invalid("endpoint must start with https:// or http://").withDetail(map[string]any{"reason": "endpoint"})
+	}
+	if accessKeyID == "" && u.hostStorage != nil {
+		accessKeyID = u.hostStorage.AccessKeyID
+	}
+	if secretAccessKey == "" && u.hostStorage != nil {
+		secretAccessKey = u.hostStorage.SecretAccessKey
+	}
+	if accessKeyID == "" {
+		return invalid("access_key_id is required").withDetail(map[string]any{"reason": "access_key_id"})
+	}
+	if secretAccessKey == "" {
+		return invalid("secret_access_key is required").withDetail(map[string]any{"reason": "secret_access_key"})
+	}
+	u.hostStorage = &fakeHostStorage{
+		Bucket:          bucket,
+		Region:          region,
+		Endpoint:        endpoint,
+		Prefix:          prefix,
+		DisableSSE:      body.DisableSSE,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		UpdatedAt:       f.now(),
+	}
+	writeJSON(w, 200, u.hostStorage.response())
+	return nil
+}
+
+func (f *Fake) testHostStorage(w http.ResponseWriter, r *http.Request) *apiError {
+	u := userFrom(r)
+	if u.hostStorage == nil {
+		return notFound("host storage")
+	}
+	if f.hostStorageTestErr != "" {
+		return errf("invalid", "%s", f.hostStorageTestErr)
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+	return nil
+}
+
+func (f *Fake) deleteHostStorage(w http.ResponseWriter, r *http.Request) *apiError {
+	u := userFrom(r)
+	u.hostStorage = nil
+	writeJSON(w, 200, HostStorage{Configured: false})
+	return nil
 }

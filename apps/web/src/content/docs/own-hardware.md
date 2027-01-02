@@ -47,11 +47,10 @@ $ repose host add
 - Pick **Linux machine** or **Mac mini** and run its line. The Linux line holds a key: never paste it into an agent.
 :::
 
-- Run `repose host add` on the Mac or Linux machine. On a Mac you enter its password; on Linux run the printed line as root.
-- `repose host ls` shows it `online` once it joins.
-- `repose host add` downloads Ubuntu, 3 GB. Linux hosts can start your first machine before it ends. To have yours wait, create `/etc/repose/whole-image` there.
+- Run `repose host add` on the host. On a Mac enter its password; on Linux run the printed line as root. `repose host ls` shows `online` once joined.
+- `repose host add` downloads Ubuntu (3 GB). Your first machine can start before it ends; create `/etc/repose/whole-image` to wait.
 
-New projects go to your host. To use repose's servers, pick **Runs on** under **Options** in **New project**, or run `repose run --host repose`. A machine stays on its host for life.
+New projects use your host. Pick **Runs on** in **New project** or pass `repose run --host repose` for repose's servers. A machine stays on its host for life.
 
 ## How many machines fit
 
@@ -61,10 +60,8 @@ Your machines share the host. A full host refuses a new one and names those you 
 
 On a Mac:
 
-- Each machine gets up to half the Mac's cores and memory, 8 GB max. macOS keeps 4 GB.
-- repose sets that memory aside until it stops. With less free, the next starts with what remains (at least 2 GB, 2 cores) until its next start.
-- macOS gets back what a machine stops using. `repose ls` shows what each holds.
-- If memory runs short, `repose host ls` says what holds the most.
+- Each machine gets half the Mac's cores and memory (8 GB max; macOS keeps 4 GB), reserved until stop. With less free, the next starts with what remains (at least 2 GB, 2 cores).
+- macOS reclaims unused memory; `repose ls` shows what each holds, and `repose host ls` names the top holder when short.
 
 A Linux machine starts a machine while 1 GB is free.
 
@@ -85,11 +82,9 @@ $ repose host restart
 ```
 :::
 
-- repose saves every running machine's memory, restarts the Mac, and restores them when you log in.
-- If a machine can't be saved, repose names it and skips the restart. `--force` restarts anyway.
-- You must be logged in at the unlocked screen; otherwise machines start fresh.
-- Any other restart (Apple menu, macOS update, power cut) loses memory.
-- You have 6 hours to log in (`repose ls` shows the deadline); after that, machines start fresh.
+- repose saves running machines' memory, restarts the Mac, and restores them at login (6-hour deadline in `repose ls`).
+- If a save fails, repose names the machine and skips restart; `--force` restarts anyway.
+- Requires an unlocked login; any other restart (Apple menu, update, power cut) starts machines fresh.
 - With FileVault on, the Mac waits at unlock after any restart. `sudo fdesetup authrestart` unlocks it once.
 
 ## Nobody logged in
@@ -108,14 +103,10 @@ To keep memory, have the Mac log you in after a restart and stay unlocked:
 
 <a id="where-your-machines-disks-go"></a><a id="disk-on-a-linux-box"></a>
 
-The installer puts all disks in one pool and prints its place and size.
+The installer builds one disk pool and prints its path and size. Pass flags after `bash -s --`; `repose host ls` shows free space.
 
-- With an empty disk (40 GB+), the installer offers to use it and skips cloud instance stores.
-- Otherwise the pool is `/var/lib/repose/guests.img`, sized to free `/` space minus 20 GB or 10% (the larger).
-- `--device /dev/nvme1n1` erases that disk for the pool; `--loop-file /var/lib/repose/guests.img` keeps the file; `--size 500` sets GB.
-- To grow the pool while machines run, rerun the installer with a larger `--size`. Pools never shrink.
-
-Pass flags after `bash -s --` in the install line. `repose host ls` shows each pool's free space.
+- Offers any empty 40 GB+ disk (skipping cloud instance stores); else uses `/var/lib/repose/guests.img` (free `/` minus 20 GB or 10%).
+- `--device /dev/nvme1n1` erases a disk; `--loop-file PATH` keeps a file; `--size 500` sets GB. Rerun with a larger `--size` to grow (pools never shrink).
 
 One machine's disk can grow to 90% of the pool, and `repose resize` refuses more. As the pool fills:
 
@@ -148,6 +139,10 @@ After 5 minutes offline you get a [notification](/docs/notifications), and one w
 
 Your machines ask the host's own resolver: they can look up names in your private network but can't connect to its addresses. Each starts with a lookup of `github.com` and `ubuntu.com`.
 
+## Direct LAN and VPN connections
+
+When your laptop shares a local network or VPN with your host, SSH and Repose Desktop [connect over private port `22220`](/docs/ssh-and-editors#direct-lan-and-vpn-connections) and fall back to `ssh.repose.run` away from home.
+
 ## Updates
 
 <a id="updates"></a>
@@ -166,11 +161,19 @@ Your Mac loads it on dictation, drops it after 5 minutes, and keeps no audio. Un
 
 Delete files or toggle on a MacBook (5+ GB free) via **Hosts** → **Turn on/off voice dictation** or `repose host set mac-mini --voice on|off`.
 
-## Snapshots stay on the host
+## Snapshots on your host
 
 <a id="snapshots-stay-on-its-disk"></a>
 
-**Snapshots on your host stay on its disk; repose keeps no copy.** If the disk dies, you lose snapshots and machines. Push work to your git remote.
+Without off-host storage, snapshots stay on your host's disk and repose keeps no copy. If the disk dies, you lose them.
+
+Configure an S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2, or MinIO) under **Hosts** or with `repose host storage set`:
+
+```
+$ repose host storage set --bucket snaps --region us-east-1
+```
+
+With a bucket set, your hosts upload incremental snapshots off-site every 4 hours while active, on stop, and 10 minutes into rest. Snapshots survive a dead server and restore onto another host.
 
 ## Remove a host
 

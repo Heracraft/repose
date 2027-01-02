@@ -27,7 +27,8 @@ var (
 	errInvalidPosition  = errors.New("rail_position must be zero or a positive number")
 	errInvalidForkTurn  = errors.New("invalid turn_index for fork")
 	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
-	errPersistFailed    = errors.New("could not save thread state to disk")
+	errPersistFailed        = errors.New("could not save thread state to disk")
+	errAccessModeEscalation = errors.New("access mode exceeds parent ceiling")
 )
 
 type liveMessageInput struct {
@@ -42,6 +43,7 @@ type activeRun struct {
 	turnID               string
 	ownedTurns           map[string]bool // all turnIDs owned by this live process/session run
 	agent                AgentKind
+	modeMu               sync.Mutex // serializes live setMode calls so stale async loosening never overwrites tightening (I-3050)
 	setMode              func(AccessMode)
 	injectLive           func(liveMessageInput) error
 	limited              *UsageLimit   // the agent was refused, and only its background work goes on
@@ -60,6 +62,7 @@ type activeRun struct {
 	told                 map[string]bool // what went out about this run, by id
 	backgroundCount      int             // what the person was last told runs in the background
 	stepStreams          map[string]*stepStreamGate
+	textStreams          map[string]*stepStreamGate
 }
 
 func (a *activeRun) ensureStepStream(stepID string, redactor *WorkspaceRedactor) *stepStreamGate {
@@ -72,6 +75,33 @@ func (a *activeRun) ensureStepStream(stepID string, redactor *WorkspaceRedactor)
 		a.stepStreams[stepID] = g
 	}
 	return g
+}
+
+func (a *activeRun) ensureTextStream(turnID string, redactor *WorkspaceRedactor) *stepStreamGate {
+	if a.textStreams == nil {
+		a.textStreams = make(map[string]*stepStreamGate, 2)
+	}
+	g, ok := a.textStreams[turnID]
+	if !ok {
+		g = newStepStreamGate(redactor)
+		a.textStreams[turnID] = g
+	}
+	return g
+}
+
+func appendTurnAssistantText(t *Turn, text string) {
+	if t == nil || text == "" {
+		return
+	}
+	t.AssistantMD += text
+	if n := len(t.Blocks); n > 0 && t.Blocks[n-1].Kind == "text" {
+		t.Blocks[n-1].Text += text
+	} else {
+		t.Blocks = append(t.Blocks, TurnBlock{
+			Kind: "text",
+			Text: text,
+		})
+	}
 }
 
 func (a *activeRun) ownsTurn(turnID string) bool {
@@ -98,10 +128,12 @@ type toolApprovalDecision struct {
 }
 
 type pendingToolApproval struct {
-	approval   PendingApproval
-	toolName   string
-	turnID     string
-	decisionCh chan toolApprovalDecision
+	approval            PendingApproval
+	toolName            string
+	turnID              string
+	approverTurnID      string // active turn on ApproverThreadID when this parent-managed approval opened
+	approverQueuedTurns int    // user-queued turns already pending on ApproverThreadID when opened
+	decisionCh          chan toolApprovalDecision
 }
 
 const maxResolvedToolApprovals = 128
@@ -125,8 +157,9 @@ type ThreadRunner struct {
 	piRPC        *piRPCManager
 	demo         bool
 
-	streamStepDelay time.Duration
-	simulateLocal   bool // test-only hook; always false in production
+	streamStepDelay           time.Duration
+	simulateLocal             bool // test-only hook; always false in production
+	allowParentManagedForTest bool // test-only hook for unit tests without a running relayBridge
 	titleGenTimeout time.Duration
 	titleExecFn     func(context.Context, asideRunSpec) (asideExecResult, error)
 	titleSem        chan struct{}
@@ -210,6 +243,7 @@ type ThreadRunner struct {
 	limitTold               map[string]time.Time // account and window -> when the person was last told
 	onTurnDone              func(machine, threadID, title string, dur time.Duration)
 	onApprovalNeeded        func(machine, threadID, kind, target string)
+	onTurnEnded             func(machine, threadID string, turn Turn)
 	onCommandActivity       func()
 	relayBridge             atomic.Pointer[relayBridge]
 	checkpoints             *checkpointManager
@@ -344,13 +378,41 @@ func (r *ThreadRunner) SetRedactor(red *WorkspaceRedactor) {
 	r.mu.Unlock()
 }
 
+func (r *ThreadRunner) flushTurnTextStreamLocked(act *activeRun, td *ThreadDetail, turnID string) string {
+	if act == nil || len(act.textStreams) == 0 || td == nil {
+		return ""
+	}
+	g, ok := act.textStreams[turnID]
+	if !ok {
+		return ""
+	}
+	delete(act.textStreams, turnID)
+	tail := g.flush()
+	if tail == "" {
+		return ""
+	}
+	for i := range td.Turns {
+		if td.Turns[i].ID == turnID {
+			appendTurnAssistantText(&td.Turns[i], tail)
+			break
+		}
+	}
+	return tail
+}
+
 func (r *ThreadRunner) flushActiveStepStreamsLocked(act *activeRun, td *ThreadDetail) {
-	if act == nil || len(act.stepStreams) == 0 || td == nil {
+	if act == nil || td == nil || (len(act.stepStreams) == 0 && len(act.textStreams) == 0) {
 		return
 	}
 	for i := range td.Turns {
 		if !act.ownsTurn(td.Turns[i].ID) {
 			continue
+		}
+		if g, ok := act.textStreams[td.Turns[i].ID]; ok {
+			if tail := g.flush(); tail != "" {
+				appendTurnAssistantText(&td.Turns[i], tail)
+			}
+			delete(act.textStreams, td.Turns[i].ID)
 		}
 		for j := range td.Turns[i].Steps {
 			st := &td.Turns[i].Steps[j]
@@ -364,6 +426,7 @@ func (r *ThreadRunner) flushActiveStepStreamsLocked(act *activeRun, td *ThreadDe
 		}
 	}
 	clear(act.stepStreams)
+	clear(act.textStreams)
 }
 
 // ConfigurePersistence attaches a per-thread 0600 disk store at dir and loads
@@ -479,6 +542,14 @@ func (r *ThreadRunner) SetNotifyHooks(
 	r.mu.Lock()
 	r.onTurnDone = onDone
 	r.onApprovalNeeded = onBlocked
+	r.mu.Unlock()
+}
+
+// SetTurnEndedHook registers the callback for every turn that ends by itself,
+// in an error or not, with a copy of the turn.
+func (r *ThreadRunner) SetTurnEndedHook(fn func(machine, threadID string, turn Turn)) {
+	r.mu.Lock()
+	r.onTurnEnded = fn
 	r.mu.Unlock()
 }
 
@@ -677,6 +748,22 @@ func (r *ThreadRunner) notifyRelayTurnWithID(machine, threadID, noticeID, kind, 
 	}
 	if b := r.getRelayBridge(); b != nil {
 		b.NotifyTurnLifecycleWithID(noticeID, threadID, kind, state, summary)
+	}
+}
+
+func (r *ThreadRunner) notifyRelayTurnForApprover(machine, threadID, approverThreadID, kind, state, summary string, onFail func()) {
+	if r == nil || !r.fleet.IsLocal(machine) {
+		if onFail != nil {
+			go onFail()
+		}
+		return
+	}
+	if b := r.getRelayBridge(); b != nil {
+		b.NotifyTurnLifecycleForTarget("", threadID, approverThreadID, kind, state, summary, onFail)
+		return
+	}
+	if onFail != nil && !r.allowParentManagedForTest {
+		go onFail()
 	}
 }
 
@@ -1411,6 +1498,7 @@ func (r *ThreadRunner) setActiveWaitingBackground(machine, threadID, turnID stri
 				turnAgent = AgentClaude
 			}
 			nextAtts := normalizeAttachmentRefs(drainQueuedMsg.Attachments)
+			td.Outcome = "" // a turn starts: how the last one ended is no longer the news
 			td.Turns = append(td.Turns, Turn{
 				ID:          nextTurnID,
 				Index:       len(td.Turns),
@@ -1433,6 +1521,7 @@ func (r *ThreadRunner) setActiveWaitingBackground(machine, threadID, turnID stri
 			td.StatusLine = "Responding"
 			td.UpdatedAt = nowStr
 			act.waitingBackground = false
+			r.flushTurnTextStreamLocked(act, td, drainPrevTurn)
 			act.addOwnedTurn(drainPrevTurn)
 			act.addOwnedTurn(nextTurnID)
 			act.turnID = nextTurnID
@@ -2362,7 +2451,7 @@ func (r *ThreadRunner) ListThreads(ctx context.Context, machineFilter, statusFil
 		approvals := r.approvalsForThread(sum.Machine, sum.ID)
 		hasPending := false
 		for _, a := range approvals {
-			if a.Status == "pending" {
+			if a.Status == "pending" && !a.ParentManaged {
 				hasPending = true
 				break
 			}
@@ -2420,7 +2509,11 @@ func (r *ThreadRunner) approvalsForThread(machine, threadID string) []PendingApp
 			toolAps = append(toolAps, clonePendingApproval(pa.approval))
 			continue
 		}
-		// Bubble delegated subagent approvals up to the parent thread (DECISIONS I-2645).
+		// Bubble delegated subagent approvals up to the parent thread (DECISIONS I-2645),
+		// except parent-managed tool_exec approvals owned by a full-mode parent agent (I-3050).
+		if pa.approval.ParentManaged {
+			continue
+		}
 		if child := r.managed[threadKey(machine, pa.approval.ThreadID)]; child != nil && child.IsSubagent && child.ParentThreadID == threadID {
 			bubbled := clonePendingApproval(pa.approval)
 			bubbled.ThreadID = threadID
@@ -2481,7 +2574,7 @@ func (r *ThreadRunner) publishParentSubagentApprovalSync(machine, parentID strin
 		patch.PendingApprovals = r.mergeThreadApprovals(machine, parentID, patch.PendingApprovals)
 		hasPending := false
 		for _, a := range patch.PendingApprovals {
-			if a.Status == "pending" {
+			if a.Status == "pending" && !a.ParentManaged {
 				hasPending = true
 				break
 			}
@@ -2738,6 +2831,11 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 		r.saveGoal(machine, joined.LeadThreadID)
 		r.publishGoal(*joined)
 	}
+	if isSubagent {
+		// A subagent gets no place of its own on the person's screen: it stands
+		// on its parent's desk (docs/interfaces/workspace-attention.md).
+		r.deskStageChild(ctx, machine, id)
+	}
 
 	if strings.TrimSpace(req.Prompt) != "" || len(req.Attachments) > 0 {
 		return r.SendMessage(ctx, machine, id, SendMessageRequest{
@@ -2958,6 +3056,10 @@ func (r *ThreadRunner) subagentIDsLocked(machine, parentID string) []string {
 func (r *ThreadRunner) descendantSubagentIDs(machine, parentID string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.descendantSubagentIDsLocked(machine, parentID)
+}
+
+func (r *ThreadRunner) descendantSubagentIDsLocked(machine, parentID string) []string {
 	visited := map[string]bool{parentID: true}
 	queue := []string{parentID}
 	var out []string
@@ -3011,7 +3113,7 @@ func (r *ThreadRunner) SettleSubagents(ctx context.Context, machine, parentID st
 		if err != nil {
 			return SettleSubagentsResponse{}, err
 		}
-		if child.Status == "working" {
+		if child.Status == "working" || child.Status == "needs_you" || r.isThreadActive(machine, target) {
 			return SettleSubagentsResponse{}, errSubagentWorking
 		}
 		if !child.Settled {
@@ -3028,7 +3130,7 @@ func (r *ThreadRunner) SettleSubagents(ctx context.Context, machine, parentID st
 		if err != nil || child.Settled {
 			continue
 		}
-		if child.Status == "working" {
+		if child.Status == "working" || child.Status == "needs_you" || r.isThreadActive(machine, cid) {
 			resp.SkippedWorking = append(resp.SkippedWorking, cid)
 			continue
 		}
@@ -3084,6 +3186,7 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	r.forgetHarnessThreadAsync(k, psMap)
 	r.revokeRelayThread(machine, id)
 	r.forgetGoalThread(machine, id, existing.GoalLead)
+	r.deskForgetThread(ctx, machine, id)
 	r.publishUsage(machine)
 	if r.checkpoints != nil && r.fleet.IsLocal(machine) {
 		if worktreeDir == "" {
@@ -3218,12 +3321,14 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 				r.stopThreadServers(ctx, machine, id, true)
 			}
 			// A parent marked done takes its idle subagents (and any nested descendants)
-			// with it, as UpdateThread does for one thread (DECISIONS I-2645).
+			// with it, as UpdateThread does for one thread (DECISIONS I-2645), and
+			// promotes any still-working subagents' parent-managed approvals to the user (I-3050).
 			settled := true
 			for _, id := range resolvedIDs {
+				r.reconcileDescendantParentManagedApprovals(machine, id)
 				for _, cid := range r.subagentIDs(machine, id) {
 					child, err := r.GetThread(ctx, machine, cid)
-					if err != nil || child.Settled || child.Status == "working" {
+					if err != nil || child.Settled || child.Status == "working" || child.Status == "needs_you" {
 						continue
 					}
 					_, _ = r.UpdateThread(ctx, machine, cid, UpdateThreadRequest{Settled: &settled})
@@ -3315,6 +3420,7 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 	for _, se := range sideEffects {
 		r.stopThreadServers(ctx, machine, se.id, false)
 		r.forgetHarnessThreadAsync(se.key, se.psMap)
+		r.deskForgetThread(ctx, machine, se.id)
 	}
 	r.revokeRelayThreads(machine, succeeded)
 	r.publishUsage(machine)
@@ -3697,6 +3803,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 			AccessMode:  td.AccessMode,
 			Agent:       turnAgent,
 		}
+		td.Outcome = ""
 		td.Turns = append(td.Turns, newTurn)
 		td.TurnCount = len(td.Turns)
 		r.recordGoalReportToLeadLocked(td, req.PeerOrigin)
@@ -3709,6 +3816,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		}
 		td.UpdatedAt = nowStr
 		prevAct.waitingBackground = false
+		r.flushTurnTextStreamLocked(prevAct, td, prevTurnID)
 		prevAct.addOwnedTurn(prevTurnID)
 		prevAct.addOwnedTurn(newTurnID)
 		prevAct.turnID = newTurnID
@@ -3937,6 +4045,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		AccessMode:  td.AccessMode,
 		Agent:       turnAgent,
 	}
+	td.Outcome = ""
 	td.Turns = append(td.Turns, newTurn)
 	td.TurnCount = len(td.Turns)
 
@@ -4366,7 +4475,7 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 			AccessMode:  td.AccessMode,
 			WorkDir:     firstNonEmpty(td.Worktree, r.fleet.LocalRepo()),
 			HomeDir:     r.scanner.homeDir,
-			SurfaceHint: surfaceHint(r.startTool.known()),
+			SurfaceHint: surfaceHintWithCaps(r.startTool.known(), r.startTool.hasManageSubagent()),
 			Prompt:      prompt,
 			RawPrompt:   prompt,
 		},
@@ -4622,6 +4731,9 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 
 	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
 	r.publishThreadPatch(compact)
+	if next == nil {
+		r.autoDenyOrphanedParentApprovals(machine, id, cpTurnID)
+	}
 	if compact.Summary.Hold != nil {
 		r.publishUsage(machine)
 	}
@@ -4767,6 +4879,19 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		td.Branch = *resolvedBranch
 	}
 	oldMode := td.AccessMode
+	if req.AccessMode != nil && *req.AccessMode != "" && strings.TrimSpace(req.CeilingThreadID) != "" {
+		// Enforce live parent AccessMode ceiling atomically under r.mu before
+		// mutating td.AccessMode (eliminates TOCTOU escalation races, I-3050).
+		if !r.isAncestorSubagentLocked(machine, req.CeilingThreadID, id) {
+			r.mu.Unlock()
+			return ThreadSummary{}, errAccessModeEscalation
+		}
+		ceilingMode := r.liveAccessModeLocked(machine, req.CeilingThreadID, AccessSupervised)
+		if accessModeStrictness(*req.AccessMode) < accessModeStrictness(ceilingMode) {
+			r.mu.Unlock()
+			return ThreadSummary{}, errAccessModeEscalation
+		}
+	}
 	if req.AccessMode != nil {
 		td.AccessMode = *req.AccessMode
 	}
@@ -4803,7 +4928,10 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 
 	var autoApproved []PendingApproval
+	var autoDenied []PendingApproval
 	var pendingWakes []chan toolApprovalDecision
+	var pendingDenyWakes []chan toolApprovalDecision
+	var activeRef *activeRun
 	var liveSetMode func(AccessMode)
 	var activeCancel context.CancelFunc
 	var newMode AccessMode
@@ -4821,6 +4949,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			loosening = !tightening && modeChanged
 		}
 		if act, ok := r.active[k]; ok && act != nil {
+			activeRef = act
 			liveSetMode = act.setMode
 			activeCancel = act.cancel
 		}
@@ -4829,21 +4958,67 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	r.markPersistDirtyLocked(machine, id)
 	summary := td.ThreadSummary
 	var childSettleIDs []string
+	var childClampIDs []string
+	if tightening {
+		// Clear session-wide tool allowances across ALL descendant subagents
+		// (even those already in supervised) so a parent-granted session allow
+		// never persists after the user tightens the parent (I-3050).
+		if newMode != AccessFull {
+			for _, did := range r.descendantSubagentIDsLocked(machine, id) {
+				dk := threadKey(machine, did)
+				if len(r.sessionAllowedTools[dk]) > 0 {
+					delete(r.sessionAllowedTools, dk)
+					r.carryAllowedLocked(dk)
+				}
+			}
+		}
+		// Collect direct children for recursive clamping so grandchildren are
+		// clamped exactly once without duplicate thread updates.
+		for _, cid := range r.subagentIDsLocked(machine, id) {
+			ck := threadKey(machine, cid)
+			var childMode AccessMode
+			if ctd := r.managed[ck]; ctd != nil {
+				childMode = ctd.AccessMode
+			} else if sum, ok := r.persistedIndex[ck]; ok {
+				childMode = sum.AccessMode
+			} else {
+				continue
+			}
+			if accessModeStrictness(childMode) < accessModeStrictness(newMode) {
+				childClampIDs = append(childClampIDs, cid)
+			}
+		}
+	}
 	if req.Settled != nil && *req.Settled {
 		for _, cid := range r.subagentIDsLocked(machine, id) {
 			ck := threadKey(machine, cid)
 			if ctd := r.managed[ck]; ctd != nil {
-				if !ctd.Settled && ctd.Status != "working" {
+				if !ctd.Settled && ctd.Status != "working" && ctd.Status != "needs_you" {
 					childSettleIDs = append(childSettleIDs, cid)
 				}
 				continue
 			}
-			if sum, ok := r.persistedIndex[ck]; ok && !sum.Settled && sum.Status != "working" {
+			if sum, ok := r.persistedIndex[ck]; ok && !sum.Settled && sum.Status != "working" && sum.Status != "needs_you" {
 				childSettleIDs = append(childSettleIDs, cid)
 			}
 		}
 	}
 	r.mu.Unlock()
+
+	applyLiveModeSerialized := func(targetMode AccessMode) {
+		if liveSetMode == nil {
+			return
+		}
+		if activeRef != nil {
+			activeRef.modeMu.Lock()
+			defer activeRef.modeMu.Unlock()
+		}
+		// Re-read live AccessMode immediately before pushing so a slower async
+		// loosening goroutine can never overwrite a subsequent tightening switch.
+		live := r.currentAccessMode(machine, id, targetMode)
+		liveSetMode(live)
+	}
+
 	if modeChanged && newMode != AccessFull && r.codexApp != nil {
 		r.codexApp.stopUnheldSubagents(machine, id) // also when the thread's own turn is over
 	}
@@ -4855,7 +5030,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			liveSetMode(newMode)
+			applyLiveModeSerialized(newMode)
 		}()
 		select {
 		case <-done:
@@ -4886,6 +5061,34 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			if !savedTmpfs && activeCancel != nil {
 				activeCancel()
 			}
+			// Still enforce plan auto-deny, descendant clamping, and approval
+			// reconciliation fail-closed even when disk persistence failed (I-3050).
+			if modeChanged && newMode == AccessPlan {
+				r.mu.Lock()
+				if cur, ok := r.managed[k]; ok && cur != nil && cur.AccessMode == AccessPlan {
+					autoDenied, pendingDenyWakes = r.autoDenyThreadToolApprovalsLocked(machine, id)
+					summary = cur.ThreadSummary
+				}
+				r.mu.Unlock()
+				if len(autoDenied) > 0 {
+					r.publishAutoDeniedToolApprovals(machine, id, autoDenied)
+				}
+				for _, ch := range pendingDenyWakes {
+					select {
+					case ch <- toolApprovalDecision{Allow: false, AllowSession: false}:
+					default:
+					}
+				}
+			}
+			if len(childClampIDs) > 0 {
+				clampMode := newMode
+				for _, cid := range childClampIDs {
+					_, _ = r.UpdateThread(ctx, machine, cid, UpdateThreadRequest{AccessMode: &clampMode})
+				}
+			}
+			if tightening {
+				r.reconcileDescendantParentManagedApprovals(machine, id)
+			}
 			if r.broker != nil {
 				r.broker.Publish(WorkspaceEvent{
 					Type:     "thread.updated",
@@ -4900,8 +5103,31 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 	if modeChanged && newMode == AccessFull {
 		r.mu.Lock()
+		// Re-verify ceiling under lock before auto-approving any waiting tool_exec.
+		ceilingOK := true
+		if strings.TrimSpace(req.CeilingThreadID) != "" {
+			ceilingMode := r.liveAccessModeLocked(machine, req.CeilingThreadID, AccessSupervised)
+			if ceilingMode != AccessFull {
+				ceilingOK = false
+			}
+		}
 		if cur, ok := r.managed[k]; ok && cur != nil && cur.AccessMode == AccessFull {
-			autoApproved, pendingWakes = r.autoApproveThreadToolApprovalsLocked(machine, id)
+			if ceilingOK {
+				autoApproved, pendingWakes = r.autoApproveThreadToolApprovalsLocked(machine, id)
+				summary = cur.ThreadSummary
+			} else {
+				cur.AccessMode = r.liveAccessModeLocked(machine, req.CeilingThreadID, AccessSupervised)
+				r.markPersistDirtyLocked(machine, id)
+				r.mu.Unlock()
+				return ThreadSummary{}, errAccessModeEscalation
+			}
+		}
+		r.mu.Unlock()
+	}
+	if modeChanged && newMode == AccessPlan {
+		r.mu.Lock()
+		if cur, ok := r.managed[k]; ok && cur != nil && cur.AccessMode == AccessPlan {
+			autoDenied, pendingDenyWakes = r.autoDenyThreadToolApprovalsLocked(machine, id)
 			summary = cur.ThreadSummary
 		}
 		r.mu.Unlock()
@@ -4912,6 +5138,15 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 	if req.Settled != nil && *req.Settled {
 		r.stopThreadServers(ctx, machine, id, true)
+	}
+	if len(childClampIDs) > 0 {
+		clampMode := newMode
+		for _, cid := range childClampIDs {
+			_, _ = r.UpdateThread(ctx, machine, cid, UpdateThreadRequest{AccessMode: &clampMode})
+		}
+	}
+	if tightening || (req.Settled != nil && *req.Settled) {
+		r.reconcileDescendantParentManagedApprovals(machine, id)
 	}
 	if len(childSettleIDs) > 0 {
 		settledTrue := true
@@ -4929,6 +5164,9 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	if len(autoApproved) > 0 {
 		r.publishAutoApprovedToolApprovals(machine, id, autoApproved)
 	}
+	if len(autoDenied) > 0 {
+		r.publishAutoDeniedToolApprovals(machine, id, autoDenied)
+	}
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
 			Type:     "thread.updated",
@@ -4938,18 +5176,24 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		})
 	}
 	r.triggerRelaySync()
-	if (!tightenedLive && liveSetMode != nil) || len(pendingWakes) > 0 {
+	if (!tightenedLive && liveSetMode != nil) || len(pendingWakes) > 0 || len(pendingDenyWakes) > 0 {
 		// Apply the live mode switch BEFORE unblocking any waiting approval
 		// callback so the agent observes the new mode (e.g. Claude
 		// set_permission_mode, ACP set_mode, Pi mode file) before issuing its
 		// very next tool call.
 		go func() {
 			if !tightenedLive && liveSetMode != nil {
-				liveSetMode(newMode)
+				applyLiveModeSerialized(newMode)
 			}
 			for _, ch := range pendingWakes {
 				select {
 				case ch <- toolApprovalDecision{Allow: true, AllowSession: false}:
+				default:
+				}
+			}
+			for _, ch := range pendingDenyWakes {
+				select {
+				case ch <- toolApprovalDecision{Allow: false, AllowSession: false}:
 				default:
 				}
 			}
@@ -5142,13 +5386,16 @@ func (r *ThreadRunner) recordResolvedToolApprovalLocked(ak string, ap PendingApp
 	}
 }
 
-// PendingToolApprovals returns all pending mid-turn approvals and questionnaires for machine (or all if machine == "").
+// PendingToolApprovals returns all pending human-facing mid-turn approvals and
+// questionnaires for machine (or all if machine == ""). Parent-managed subagent
+// tool_exec approvals (I-3050) are excluded so YOLO users never see them in
+// global approval badges or Machine > Access.
 func (r *ThreadRunner) PendingToolApprovals(machine string) []PendingApproval {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]PendingApproval, 0, len(r.toolApprovals))
 	for _, pa := range r.toolApprovals {
-		if pa != nil && pa.approval.Status == "pending" && (machine == "" || pa.approval.Machine == machine) {
+		if pa != nil && pa.approval.Status == "pending" && !pa.approval.ParentManaged && (machine == "" || pa.approval.Machine == machine) {
 			out = append(out, clonePendingApproval(pa.approval))
 		}
 	}
@@ -5357,7 +5604,7 @@ func (r *ThreadRunner) autoApproveThreadToolApprovalsLocked(machine, threadID st
 				otherPending = true
 			}
 		}
-		if len(approved) > 0 && !otherPending && td.Status == "needs_you" {
+		if len(approved) > 0 && !otherPending && (td.Status == "needs_you" || strings.HasPrefix(td.StatusLine, "Waiting for parent approval:")) {
 			td.Status = "working"
 			td.Bucket = BucketActive
 			td.StatusLine = "Resuming in YOLO"
@@ -5372,7 +5619,15 @@ func (r *ThreadRunner) publishAutoApprovedToolApprovals(machine, threadID string
 	if len(approved) == 0 {
 		return
 	}
+	var parentID string
+	r.mu.Lock()
+	if td := r.managed[threadKey(machine, threadID)]; td != nil && td.IsSubagent && td.ParentThreadID != "" {
+		parentID = td.ParentThreadID
+	}
+	r.mu.Unlock()
+
 	if r.broker != nil {
+		hadHuman := false
 		for _, ap := range approved {
 			r.broker.Publish(WorkspaceEvent{
 				Type:     "approval.updated",
@@ -5380,11 +5635,19 @@ func (r *ThreadRunner) publishAutoApprovedToolApprovals(machine, threadID string
 				ThreadID: threadID,
 				Payload:  ap,
 			})
+			if !ap.ParentManaged {
+				hadHuman = true
+				if parentID != "" {
+					r.publishParentSubagentApprovalSync(machine, parentID, ap)
+				}
+			}
 		}
-		r.broker.Publish(WorkspaceEvent{
-			Type:    "fleet.updated",
-			Machine: machine,
-		})
+		if hadHuman {
+			r.broker.Publish(WorkspaceEvent{
+				Type:    "fleet.updated",
+				Machine: machine,
+			})
+		}
 	}
 	if r.gov != nil {
 		r.gov.PublishState(machine)
@@ -5875,6 +6138,20 @@ func (r *ThreadRunner) handleClaudeToolApproval(
 			return cancelled
 		}
 	}
+	// Plan mode is strictly read-only across all six harnesses (I-3050):
+	// auto-deny mutating or mode-exit tool requests without prompting the user.
+	// AskUserQuestion was handled above and stays interactive.
+	if r.currentAccessMode(machine, threadID, AccessSupervised) == AccessPlan {
+		denyMsg := "Plan mode is read-only. Use read-only tools, or switch mode if you need to run commands or edit files."
+		if strings.EqualFold(toolName, "ExitPlanMode") {
+			denyMsg = "Plan mode is active. Present your plan in your reply; the user or parent agent will switch the mode when ready."
+		} else if r.isSubagentThread(machine, threadID) {
+			denyMsg = "Plan mode is read-only. Use read-only tools, or tell your parent agent if you need command or write access."
+		}
+		resp := buildClaudeControlResponse(requestID, false, creq.Input, denyMsg)
+		_ = stdinWriter.WriteLine(resp)
+		return false
+	}
 	dec, cancelled := r.requestToolExecApproval(
 		ctx,
 		machine,
@@ -5950,8 +6227,9 @@ func (r *ThreadRunner) requestQuestionnaire(
 			ap.SubagentThreadID = td.ID
 			ap.SubagentTitle = td.Title
 			ap.SubagentRole = td.SubagentRole
-			pa.approval = ap
 		}
+		ap.Cwd, ap.Branch = td.Worktree, td.Branch
+		pa.approval = ap
 		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
@@ -6017,7 +6295,7 @@ func (r *ThreadRunner) requestQuestionnaire(
 				if updatedAp != nil {
 					r.recordResolvedToolApprovalLocked(ak, *updatedAp)
 				}
-				if !hasPendingApprovalLocked(td) && td.Status == "needs_you" {
+				if !hasHumanPendingApprovalLocked(td) && td.Status == "needs_you" {
 					td.Status = "working"
 					td.Bucket = BucketActive
 					td.StatusLine = ""
@@ -6076,13 +6354,23 @@ func (r *ThreadRunner) requestToolExecApproval(
 		toolName = "tool"
 	}
 
-	// Auto-allow immediately if the thread is in YOLO mode or user already
-	// granted session-level approval for this tool on this thread.
-	if r.currentAccessMode(machine, threadID, AccessSupervised) == AccessFull {
+	// Auto-allow immediately if the thread is in YOLO mode, auto-deny if in
+	// Plan mode (I-3050), or allow if user already granted session-level approval.
+	liveMode := r.currentAccessMode(machine, threadID, AccessSupervised)
+	if liveMode == AccessFull {
 		return toolApprovalDecision{Allow: true, AllowSession: false}, false
+	}
+	if liveMode == AccessPlan {
+		return toolApprovalDecision{Allow: false, AllowSession: false}, false
 	}
 	if r.isToolAllowedForSession(machine, threadID, toolName) {
 		return toolApprovalDecision{Allow: true, AllowSession: true}, false
+	}
+	// A supervised thread runs this daemon's own verbs for itself without a
+	// card (docs/interfaces/workspace-attention.md, "Supervised mode").
+	if r.currentAccessMode(machine, threadID, AccessSupervised) == AccessSupervised && r.fleet.IsLocal(machine) &&
+		allowsOwnVerb(toolName, input, threadID) {
+		return toolApprovalDecision{Allow: true, AllowSession: false}, false
 	}
 
 	approvalID := "apr-tool-" + approvalSuffix
@@ -6110,13 +6398,21 @@ func (r *ThreadRunner) requestToolExecApproval(
 	tk := threadKey(machine, threadID)
 	ak := toolApprovalKey(machine, approvalID)
 
+	canWake := r.canWakeRelayApprover()
 	r.mu.Lock()
-	// Re-check under lock so a concurrent UpdateThread -> AccessFull cannot race.
-	if td, ok := r.managed[tk]; ok && td != nil && td.AccessMode == AccessFull {
-		r.mu.Unlock()
-		return toolApprovalDecision{Allow: true, AllowSession: false}, false
+	// Re-check under lock so a concurrent UpdateThread -> AccessFull or AccessPlan cannot race.
+	if td, ok := r.managed[tk]; ok && td != nil {
+		if td.AccessMode == AccessFull {
+			r.mu.Unlock()
+			return toolApprovalDecision{Allow: true, AllowSession: false}, false
+		}
+		if td.AccessMode == AccessPlan {
+			r.mu.Unlock()
+			return toolApprovalDecision{Allow: false, AllowSession: false}, false
+		}
 	}
 	var parentID string
+	var approverID string
 	var tdPatch CompactMutationResponse
 	hasTD := false
 	if td, ok := r.managed[tk]; ok {
@@ -6125,8 +6421,24 @@ func (r *ThreadRunner) requestToolExecApproval(
 			ap.SubagentThreadID = td.ID
 			ap.SubagentTitle = td.Title
 			ap.SubagentRole = td.SubagentRole
-			pa.approval = ap
+			if canWake {
+				if fullAnc := r.fullParentApproverLocked(machine, td); fullAnc != "" {
+					approverID = fullAnc
+					ap.ParentManaged = true
+					ap.ApproverThreadID = fullAnc
+					akParent := threadKey(machine, fullAnc)
+					if act := r.active[akParent]; act != nil {
+						pa.approverTurnID = act.turnID
+					}
+					if ptd := r.managed[akParent]; ptd != nil {
+						pa.approverQueuedTurns = len(ptd.Queue)
+					}
+				}
+			}
 		}
+		ap.Cwd, ap.Branch = td.Worktree, td.Branch
+		ap.GroupKey = approvalGroupKey(ap.Kind, toolName, ap.Cwd, ap.Branch, input)
+		pa.approval = ap
 		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
@@ -6136,9 +6448,18 @@ func (r *ThreadRunner) requestToolExecApproval(
 			}
 		}
 		td.PendingApprovals = append(td.PendingApprovals, clonePendingApproval(ap))
-		td.Status = "needs_you"
-		td.Bucket = BucketNeedsYou
-		td.StatusLine = "Waiting for approval: " + toolName
+		if ap.ParentManaged {
+			// Do not clobber needs_you if a parallel human questionnaire is open (I-3050).
+			if !hasHumanPendingApprovalLocked(td) {
+				td.Status = "working"
+				td.Bucket = BucketActive
+				td.StatusLine = "Waiting for parent approval: " + toolName
+			}
+		} else {
+			td.Status = "needs_you"
+			td.Bucket = BucketNeedsYou
+			td.StatusLine = "Waiting for approval: " + toolName
+		}
 		td.UpdatedAt = ap.CreatedAt
 		tdPatch = buildCompactMutationLocked(td, matchedTurnIdx)
 		hasTD = true
@@ -6157,21 +6478,30 @@ func (r *ThreadRunner) requestToolExecApproval(
 		if hasTD {
 			r.publishThreadPatch(tdPatch)
 		}
-		if parentID != "" {
+		if parentID != "" && !ap.ParentManaged {
 			r.publishParentSubagentApprovalSync(machine, parentID, ap)
 		}
-		r.broker.Publish(WorkspaceEvent{
-			Type:    "fleet.updated",
-			Machine: machine,
-		})
+		if !ap.ParentManaged {
+			r.broker.Publish(WorkspaceEvent{
+				Type:    "fleet.updated",
+				Machine: machine,
+			})
+		}
 	}
-	if r.gov != nil {
+	if r.gov != nil && !ap.ParentManaged {
 		r.gov.PublishState(machine)
 	}
 	if r.tellOnce(machine, threadID, approvalID) {
-		r.notifyRelayTurn(machine, threadID, "needs_input", "needs_input", "")
-		if onBlocked != nil {
-			onBlocked(machine, threadID, "tool_exec", toolName)
+		if ap.ParentManaged {
+			relaySummary := formatParentApprovalRelaySummary(approvalID, toolName, ap.Command)
+			r.notifyRelayTurnForApprover(machine, threadID, approverID, "needs_input", "needs_input", relaySummary, func() {
+				r.promoteToolApprovalToHuman(machine, approvalID)
+			})
+		} else {
+			r.notifyRelayTurn(machine, threadID, "needs_input", "needs_input", "")
+			if onBlocked != nil {
+				onBlocked(machine, threadID, "tool_exec", toolName)
+			}
 		}
 	}
 
@@ -6180,15 +6510,19 @@ func (r *ThreadRunner) requestToolExecApproval(
 		return dec, false
 	case <-ctx.Done():
 		r.mu.Lock()
-		_, stillPending := r.toolApprovals[ak]
+		prevPA, stillPending := r.toolApprovals[ak]
 		delete(r.toolApprovals, ak)
+		wasParentManaged := ap.ParentManaged
+		if prevPA != nil {
+			wasParentManaged = prevPA.approval.ParentManaged
+		}
 		var updatedAp *PendingApproval
 		var tdDonePatch CompactMutationResponse
 		hasTDDone := false
 		if stillPending {
 			if td, ok := r.managed[tk]; ok {
 				updatedAp = markToolApprovalDeniedLocked(td, approvalID)
-				if !hasPendingApprovalLocked(td) && td.Status == "needs_you" {
+				if !hasHumanPendingApprovalLocked(td) && td.Status == "needs_you" {
 					td.Status = "working"
 					td.Bucket = BucketActive
 					td.StatusLine = ""
@@ -6217,15 +6551,17 @@ func (r *ThreadRunner) requestToolExecApproval(
 				if hasTDDone {
 					r.publishThreadPatch(tdDonePatch)
 				}
-				if parentID != "" {
+				if parentID != "" && !wasParentManaged {
 					r.publishParentSubagentApprovalSync(machine, parentID, *updatedAp)
 				}
-				r.broker.Publish(WorkspaceEvent{
-					Type:    "fleet.updated",
-					Machine: machine,
-				})
+				if !wasParentManaged {
+					r.broker.Publish(WorkspaceEvent{
+						Type:    "fleet.updated",
+						Machine: machine,
+					})
+				}
 			}
-			if r.gov != nil {
+			if r.gov != nil && !wasParentManaged {
 				r.gov.PublishState(machine)
 			}
 		}
@@ -6346,6 +6682,7 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 	}
 
 	var parentID string
+	wasParentManaged := apCopy.ParentManaged
 	var tdPatch CompactMutationResponse
 	hasTD := false
 	if td, exists := r.managed[tk]; exists {
@@ -6359,26 +6696,32 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 			}
 		}
 		otherPending := false
+		otherHumanPending := false
 		for i := range td.PendingApprovals {
 			if td.PendingApprovals[i].ID == approvalID {
 				td.PendingApprovals[i] = clonePendingApproval(apCopy)
 			} else if td.PendingApprovals[i].Status == "pending" {
 				otherPending = true
+				if !td.PendingApprovals[i].ParentManaged {
+					otherHumanPending = true
+				}
 			}
 		}
-		if !otherPending {
+		if !otherPending || !otherHumanPending {
 			td.Status = "working"
 			td.Bucket = BucketActive
-			if pa.approval.Kind == "questionnaire" {
-				if allow {
-					td.StatusLine = "Resuming with your answers"
+			if !otherPending {
+				if pa.approval.Kind == "questionnaire" {
+					if allow {
+						td.StatusLine = "Resuming with your answers"
+					} else {
+						td.StatusLine = "Question dismissed, continuing"
+					}
+				} else if allow {
+					td.StatusLine = "Resuming after approval"
 				} else {
-					td.StatusLine = "Question dismissed, continuing"
+					td.StatusLine = "Tool denied, continuing"
 				}
-			} else if allow {
-				td.StatusLine = "Resuming after approval"
-			} else {
-				td.StatusLine = "Tool denied, continuing"
 			}
 			r.steerWaitingLocked(machine, pa.approval.ThreadID, r.active[tk], td)
 		}
@@ -6414,15 +6757,17 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 		if hasTD {
 			r.publishThreadPatch(tdPatch)
 		}
-		if parentID != "" {
+		if parentID != "" && !wasParentManaged {
 			r.publishParentSubagentApprovalSync(machine, parentID, apCopy)
 		}
-		r.broker.Publish(WorkspaceEvent{
-			Type:    "fleet.updated",
-			Machine: machine,
-		})
+		if !wasParentManaged {
+			r.broker.Publish(WorkspaceEvent{
+				Type:    "fleet.updated",
+				Machine: machine,
+			})
+		}
 	}
-	if r.gov != nil {
+	if r.gov != nil && !wasParentManaged {
 		r.gov.PublishState(machine)
 	}
 
@@ -6506,6 +6851,7 @@ func (r *ThreadRunner) handleApprovalResolved(ap PendingApproval, grant *Connect
 	td.UpdatedAt = nowStr
 
 	systemNote := fmt.Sprintf("Access granted for %s (%s · %s)", ap.Connector, scope, formatGrantDuration(dur))
+	td.Outcome = ""
 	td.Turns = append(td.Turns, Turn{
 		ID:          turnID,
 		Index:       len(td.Turns),
@@ -6998,7 +7344,7 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			OnSessionID:       r.sessionKeeper(machine, threadID, turnID, agent, sessID, startEpoch),
 			Mentions:          mentions,
 			Attachments:       attachments,
-			SurfaceHint:       surfaceHint(r.startTool.find()),
+			SurfaceHint:       surfaceHintWithCaps(r.startTool.find(), r.startTool.hasManageSubagent()),
 			InlineSurfaceHint: !agentUsesNativeSurfaceHint(agent) && (sessID == "" || !sessSurfaceHintSent) && shouldPrependInlineSurfaceHint(modelPrompt),
 		}
 		if td != nil {
@@ -7304,6 +7650,7 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 	}
 	isPriorOwnedTurn := act != nil && act.turnID != turnID && act.ownsTurn(turnID)
 	applied := false
+	flushedTextDelta := ""
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
@@ -7354,6 +7701,7 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 						g := act.ensureStepStream(step.ID, r.redactor)
 						step.Output = g.push(step.Output)
 					}
+					flushedTextDelta = r.flushTurnTextStreamLocked(act, td, turnID)
 					applied = true
 					td.Turns[i].Steps = append(td.Turns[i].Steps, step)
 					td.Turns[i].Blocks = append(td.Turns[i].Blocks, TurnBlock{
@@ -7381,6 +7729,15 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 	}
 
 	if r.broker != nil {
+		if flushedTextDelta != "" {
+			r.broker.Publish(WorkspaceEvent{
+				Type:     "thread.delta",
+				Machine:  machine,
+				ThreadID: threadID,
+				TurnID:   turnID,
+				Delta:    flushedTextDelta,
+			})
+		}
 		stCopy := cloneToolStep(step)
 		r.broker.Publish(WorkspaceEvent{
 			Type:     "thread.delta",
@@ -7513,50 +7870,55 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 }
 
 func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
+	if delta == "" {
+		return
+	}
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
-	if act := r.active[k]; act != nil && act.replay != nil && act.turnID == turnID {
+	act := r.active[k]
+	if act != nil && act.replay != nil && act.turnID == turnID {
 		act.replay.text.WriteString(delta)
 		r.mu.Unlock()
 		return
 	}
-	if act := r.active[k]; act != nil && act.turnID != turnID {
+	if act != nil && act.turnID != turnID {
 		r.mu.Unlock()
 		return
 	}
-	applied := false
-	if td, ok := r.managed[k]; ok {
-		for i := range td.Turns {
-			if td.Turns[i].ID == turnID {
-				if !td.Turns[i].Streaming {
-					r.mu.Unlock()
-					return
-				}
-				applied = true
-				td.Turns[i].AssistantMD += delta
-				if delta != "" {
-					blks := td.Turns[i].Blocks
-					if n := len(blks); n > 0 && blks[n-1].Kind == "text" {
-						blks[n-1].Text += delta
-					} else {
-						td.Turns[i].Blocks = append(blks, TurnBlock{
-							Kind: "text",
-							Text: delta,
-						})
-					}
-				}
-				break
-			}
-		}
-		if applied {
-			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			r.steerWaitingLocked(machine, threadID, r.active[k], td)
-		}
-	}
-	r.mu.Unlock()
-	if !applied {
+	td, ok := r.managed[k]
+	if !ok {
+		r.mu.Unlock()
 		return
 	}
+	turnIdx := -1
+	for i := range td.Turns {
+		if td.Turns[i].ID == turnID {
+			if !td.Turns[i].Streaming {
+				r.mu.Unlock()
+				return
+			}
+			turnIdx = i
+			break
+		}
+	}
+	if turnIdx < 0 {
+		r.mu.Unlock()
+		return
+	}
+	var safeDelta string
+	if act != nil {
+		safeDelta = act.ensureTextStream(turnID, r.redactor).push(delta)
+	} else {
+		safeDelta = r.redactor.Redact(delta)
+	}
+	if safeDelta == "" {
+		r.mu.Unlock()
+		return
+	}
+	appendTurnAssistantText(&td.Turns[turnIdx], safeDelta)
+	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	r.steerWaitingLocked(machine, threadID, act, td)
+	r.mu.Unlock()
 
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
@@ -7564,7 +7926,7 @@ func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 			Machine:  machine,
 			ThreadID: threadID,
 			TurnID:   turnID,
-			Delta:    delta,
+			Delta:    safeDelta,
 		})
 	}
 }
@@ -7678,6 +8040,12 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	title = td.Title
 	onDone = r.onTurnDone
 	pruneResolvedApprovalsLocked(td)
+	settleTurnEndLocked(td, finishedIdx, false, time.Now())
+	onEnded := r.onTurnEnded
+	var endedTurn Turn
+	if finishedIdx >= 0 {
+		endedTurn = cloneTurn(td.Turns[finishedIdx])
+	}
 
 	compact := buildCompactMutationLocked(td, finishedIdx)
 	shouldRefineTitle := r.titleNeedsRefine[k] && !r.titleManual[k] && len(td.Turns) > 0
@@ -7716,12 +8084,18 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	r.saveBeforeTelling(act, machine, threadID)
 	r.notifyCommandActivity()
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "completed", nextState, turnSummary)
+	if next == nil {
+		r.autoDenyOrphanedParentApprovals(machine, threadID, turnID)
+	}
 	r.onGoalWorkerTurnEnded(machine, threadID, turnSummary, false)
 	if shouldRefineTitle {
 		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
 	}
 	if onDone != nil {
 		onDone(machine, threadID, title, time.Duration(durationMs)*time.Millisecond)
+	}
+	if onEnded != nil && finishedIdx >= 0 {
+		onEnded(machine, threadID, endedTurn)
 	}
 
 	if finishedIdx >= 0 {
@@ -7789,6 +8163,7 @@ func (r *ThreadRunner) promoteQueuedLocked(k string, td *ThreadDetail, prevTop s
 		turnAgent = AgentClaude
 	}
 	next := &promotedTurn{turnID: "turn-" + shortRandHex(5), msg: msg, done: make(chan struct{})}
+	td.Outcome = ""
 	td.Turns = append(td.Turns, Turn{
 		ID:          next.turnID,
 		Index:       len(td.Turns),
@@ -7922,6 +8297,12 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 	}
 	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	pruneResolvedApprovalsLocked(td)
+	settleTurnEndLocked(td, failedIdx, true, time.Now())
+	onEnded := r.onTurnEnded
+	var endedTurn Turn
+	if failedIdx >= 0 {
+		endedTurn = cloneTurn(td.Turns[failedIdx])
+	}
 	r.markPersistDirtyLocked(machine, threadID)
 	compact := buildCompactMutationLocked(td, failedIdx)
 	cpWorktree := td.Worktree
@@ -7942,6 +8323,9 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 	r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", relaySummary)
 	r.saveBeforeTelling(act, machine, threadID)
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", relaySummary)
+	if hold == nil {
+		r.autoDenyOrphanedParentApprovals(machine, threadID, turnID)
+	}
 	r.onGoalWorkerTurnEnded(machine, threadID, relaySummary, true)
 	if hold != nil {
 		r.publishUsage(machine)
@@ -7949,6 +8333,9 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 	}
 	if queueWaits && hold == nil {
 		r.notifyTurnFailed(machine, threadID)
+	}
+	if onEnded != nil && failedIdx >= 0 {
+		onEnded(machine, threadID, endedTurn)
 	}
 	if failedIdx >= 0 {
 		r.spawnTurnCheckpoint(machine, threadID, cpWorktree, failedIdx+1, turnID)

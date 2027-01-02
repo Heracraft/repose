@@ -55,7 +55,9 @@ var (
 	oauthKVSecretRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_token|client_secret|authorization_code|device_code|oauth_token|oauth_verifier|oauth_token_secret)\b(["']?\s*[:=]\s*)(["']?)([^\s"',;}\]]+)`)
 	bearerHeaderRe  = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*Bearer\s+)([A-Za-z0-9._~+/=-]{20,})`)
 	jwtValueRe      = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$`)
+	standaloneJWTRe = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 	providerTokRe   = regexp.MustCompile(`(?:4/0A|4%2[fF]0A|1//0|1%2[fF]%2[fF]0|ya29\.|gh[our]_)[A-Za-z0-9._%-]{20,}`)
+	apiKeyTokRe     = regexp.MustCompile(`\b(?:(?:sk_live_|sk_test_|rk_live_|rk_test_|whsec_|polar_oat_|repose_tok_|ghp_|ghs_|github_pat_)[A-Za-z0-9_-]{12,}|(?:polar_|rpt_)[A-Za-z0-9_-]{12,}|(?:sk-ant-|sk-or-v1-|sk-proj-)[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{35}\b)`)
 	claudePasteRe   = regexp.MustCompile(`([A-Za-z0-9_-]{28,})#([A-Za-z0-9_-]{12,})`)
 	ageSecretRe     = regexp.MustCompile(`(?i)\b(AGE-SECRET-KEY-1)([A-Z0-9]{12,})`)
 	encodedOAuthRe  = regexp.MustCompile(`(?i)(%(?:3[fF]|26|23)(?:code|authorization_code|auth_code|access_token|refresh_token|id_token|client_secret|device_code|oauth_token|oauth_verifier)%3[dD])([A-Za-z0-9._~%-]{16,})`)
@@ -1967,7 +1969,7 @@ func scrubOAuthURL(u string) (string, bool) {
 	return scrubProviderTokensInString(b.String()), true
 }
 
-func containsProviderTokenMarker(s string) bool {
+func containsLegacyOAuthProviderMarker(s string) bool {
 	if strings.IndexByte(s, '/') >= 0 && (strings.Contains(s, "4/0") || strings.Contains(s, "1//0")) {
 		return true
 	}
@@ -1986,14 +1988,66 @@ func containsProviderTokenMarker(s string) bool {
 	return false
 }
 
+func containsAPIKeyMarker(s string) bool {
+	if strings.IndexByte(s, '_') >= 0 {
+		if strings.Contains(s, "sk_live_") || strings.Contains(s, "sk_test_") ||
+			strings.Contains(s, "rk_live_") || strings.Contains(s, "rk_test_") ||
+			strings.Contains(s, "whsec_") ||
+			strings.Contains(s, "polar_") ||
+			strings.Contains(s, "ghp_") || strings.Contains(s, "ghs_") || strings.Contains(s, "github_pat_") ||
+			strings.Contains(s, "rpt_") || strings.Contains(s, "repose_tok_") {
+			return true
+		}
+	}
+	if strings.IndexByte(s, '-') >= 0 {
+		if strings.Contains(s, "sk-") ||
+			strings.Contains(s, "xoxb-") || strings.Contains(s, "xoxa-") ||
+			strings.Contains(s, "xoxp-") || strings.Contains(s, "xoxr-") || strings.Contains(s, "xoxs-") {
+			return true
+		}
+	}
+	return strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA") || strings.Contains(s, "AIza")
+}
+
+func containsStandaloneJWTMarker(s string) bool {
+	return strings.IndexByte(s, '.') >= 0 && strings.Contains(s, "eyJ")
+}
+
+func containsProviderTokenMarker(s string) bool {
+	return containsLegacyOAuthProviderMarker(s) || containsAPIKeyMarker(s) || containsStandaloneJWTMarker(s)
+}
+
 func scrubProviderTokensInString(s string) string {
 	if !containsProviderTokenMarker(s) {
 		return s
 	}
-	return providerTokRe.ReplaceAllStringFunc(s, func(m string) string {
-		pfx := extractProviderTokenPrefix(m)
-		return pfx + "[REDACTED]"
-	})
+	out := s
+	if containsLegacyOAuthProviderMarker(out) {
+		out = providerTokRe.ReplaceAllStringFunc(out, func(m string) string {
+			pfx := extractProviderTokenPrefix(m)
+			return pfx + "[REDACTED]"
+		})
+	}
+	if containsAPIKeyMarker(out) {
+		out = apiKeyTokRe.ReplaceAllStringFunc(out, func(m string) string {
+			pfx := extractProviderTokenPrefix(m)
+			if pfx == "" {
+				return "[REDACTED]"
+			}
+			body := m[len(pfx):]
+			if isPlaceholderSecretValue(body) {
+				return m
+			}
+			if (pfx == "polar_" || pfx == "rpt_") && isPureLowerSnakeIdentifier(body) {
+				return m
+			}
+			return pfx + "[REDACTED]"
+		})
+	}
+	if containsStandaloneJWTMarker(out) {
+		out = standaloneJWTRe.ReplaceAllString(out, "[REDACTED]")
+	}
+	return out
 }
 
 func shouldScrubURLParam(rawKey, rawVal string) bool {
@@ -2100,7 +2154,7 @@ func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int, hasKV, hasProv, ha
 		tail = strings.TrimSuffix(tail, `\`)
 	}
 
-	isProvider := hasProv && hasProviderTokenPrefix(tail)
+	isProvider := hasProv && (hasProviderTokenPrefix(tail) || strings.HasPrefix(tail, "eyJ"))
 	couldBeClaudePaste := !isProvider && hasHash && isBase64URLOrHashRun(tail) && len(tail) >= 16
 	if !isProvider && !couldBeClaudePaste {
 		return "", i, false
@@ -2162,10 +2216,9 @@ func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int, hasKV, hasProv, ha
 	}
 
 	if isProvider {
-		pfx := extractProviderTokenPrefix(joined)
-		if len(joined)-len(pfx) >= 20 {
+		if scrubbed := scrubProviderTokensInString(joined); scrubbed != joined {
 			prefixLine := scrubSingleLineOAuth(line[:tokStart])
-			return prefixLine + pfx + "[REDACTED]" + scrubSingleLineOAuth(suffix), last, true
+			return prefixLine + scrubbed + scrubSingleLineOAuth(suffix), last, true
 		}
 	}
 	if couldBeClaudePaste {
@@ -2337,12 +2390,9 @@ func scrubInlineOAuthTokensHints(s string, hasProv, hasKV, hasBearer, hasHash bo
 	}
 	out := s
 
-	// Provider-prefixed OAuth codes and tokens (4/0A..., 1//0..., ya29...., gho_/ghu_/ghr_).
+	// Provider-prefixed OAuth codes, API keys, and standalone 3-segment JWTs.
 	if hasProv && containsProviderTokenMarker(out) {
-		out = providerTokRe.ReplaceAllStringFunc(out, func(m string) string {
-			pfx := extractProviderTokenPrefix(m)
-			return pfx + "[REDACTED]"
-		})
+		out = scrubProviderTokensInString(out)
 	}
 
 	// Claude OOB code#state paste codes (<28+ b64url>#<12+ b64url>).
@@ -2415,7 +2465,17 @@ func hasProviderTokenPrefix(s string) bool {
 }
 
 func extractProviderTokenPrefix(s string) string {
-	for _, p := range []string{"4/0A", "4%2F0A", "4%2f0A", "1//0", "1%2F%2F0", "1%2f%2f0", "ya29.", "gho_", "ghu_", "ghr_"} {
+	for _, p := range []string{
+		"4/0A", "4%2F0A", "4%2f0A", "1//0", "1%2F%2F0", "1%2f%2f0", "ya29.",
+		"github_pat_", "repose_tok_", "polar_oat_",
+		"sk-or-v1-", "sk-proj-", "sk-ant-",
+		"sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_",
+		"polar_", "rpt_",
+		"gho_", "ghu_", "ghr_", "ghp_", "ghs_",
+		"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+		"AKIA", "ASIA", "AIza",
+		"sk-",
+	} {
 		if strings.HasPrefix(s, p) {
 			return p
 		}
@@ -2899,6 +2959,77 @@ func holdPointInSingleTailLine(line string, baseOffset int) int {
 	if lineEndsWithSecretOrURLCandidate(line) {
 		return baseOffset + candidateStartInLine(line)
 	}
+	// Hold partial or in-progress provider secret prefixes and JWT prefixes on
+	// the active tail line so chunked streaming never emits leading bytes before
+	// the full token arrives.
+	if holdOff := findPartialSecretPrefixHoldInLine(line); holdOff >= 0 {
+		return baseOffset + holdOff
+	}
+	return -1
+}
+
+var streamingSecretPrefixes = []string{
+	"sk_live_", "sk_test_", "rk_live_", "rk_test_", "whsec_",
+	"polar_oat_", "polar_",
+	"sk-ant-", "sk-or-v1-", "sk-proj-", "sk-",
+	"AKIA", "ASIA",
+	"ghp_", "ghs_", "gho_", "ghu_", "ghr_", "github_pat_",
+	"rpt_", "repose_tok_",
+	"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+	"AIza",
+	"eyJ",
+	"ya29.", "4/0A", "1//0",
+}
+
+func tailSubTokenStart(tok string) int {
+	for i := len(tok) - 1; i >= 0; i-- {
+		switch tok[i] {
+		case '=', '"', '\'', '`', ':', '(', '[', '{', ',', ';', '<', '>', '!', '|', ')', ']', '}', '?', '&', '#':
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func isStreamingSecretPrefixCandidate(sub string) bool {
+	if sub == "" {
+		return false
+	}
+	for _, p := range streamingSecretPrefixes {
+		if len(sub) < len(p) {
+			if strings.HasPrefix(p, sub) {
+				return true
+			}
+		} else if strings.HasPrefix(sub, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func findPartialSecretPrefixHoldInLine(line string) int {
+	trimmedCR := strings.TrimSuffix(line, "\r")
+	if trimmedCR == "" {
+		return -1
+	}
+	lastByte := trimmedCR[len(trimmedCR)-1]
+	if lastByte == ' ' || lastByte == '\t' {
+		return -1
+	}
+	lastWS := strings.LastIndexAny(trimmedCR, " \t")
+	tokStart := lastWS + 1
+	tok := trimmedCR[tokStart:]
+	subOff := tailSubTokenStart(tok)
+	sub := tok[subOff:]
+	if isStreamingSecretPrefixCandidate(sub) {
+		return tokStart + subOff
+	}
+	if slash := strings.LastIndexByte(sub, '/'); slash >= 0 && slash+1 < len(sub) {
+		afterSlash := sub[slash+1:]
+		if isStreamingSecretPrefixCandidate(afterSlash) {
+			return tokStart + subOff + slash + 1
+		}
+	}
 	return -1
 }
 
@@ -2941,8 +3072,7 @@ func lineEndsWithSecretOrURLCandidate(line string) bool {
 		strings.ContainsAny(tok, "?&#=") ||
 		strings.HasPrefix(tok, "/") && (containsFoldASCII(tok, "callback") || containsFoldASCII(tok, "oauth") || containsFoldASCII(tok, "auth")) ||
 		containsFoldASCII(tok, "localhost:") || strings.Contains(tok, "127.0.0.1:") || strings.Contains(tok, "[::1]:") ||
-		strings.Contains(tok, "4/0") || strings.Contains(tok, "1//0") || strings.Contains(tok, "ya29.") ||
-		strings.Contains(tok, "gho_") || strings.Contains(tok, "ghu_") || strings.Contains(tok, "ghr_") {
+		containsProviderTokenMarker(tok) {
 		return true
 	}
 	// Incomplete URL scheme at tail (e.g. "http", "https:", "https:/", "cursor:").

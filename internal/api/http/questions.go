@@ -266,23 +266,30 @@ func (s *Server) cancelQuestion(w http.ResponseWriter, r *http.Request) error {
 // would let one answer for the owner. ntfy's http button POSTs directly.
 var replyPage = template.Must(template.New("reply").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex"><title>repose</title>
 <style>
-body{margin:0;background:#fafaf9;color:#1c1917;font:16px/1.5 system-ui,sans-serif}
-main{max-width:34rem;margin:0 auto;padding:3rem 16px}
-h1{font:600 1.35rem/1.3 "Noto Serif",Georgia,serif;margin:0 0 1rem}
-p{margin:0 0 1rem}.q{white-space:pre-wrap;border-left:3px solid #d6d3d1;padding-left:.75rem}
-button{font:inherit;padding:.5rem 1.1rem;border:1px solid #1c1917;background:#1c1917;color:#fafaf9;border-radius:4px;cursor:pointer}
-.muted{color:#57534e;font-size:.9rem}
-@media (prefers-color-scheme:dark){body{background:#1c1917;color:#f5f5f4}.q{border-color:#57534e}button{background:#f5f5f4;color:#1c1917;border-color:#f5f5f4}.muted{color:#a8a29e}}
+:root{--bg:#fafafa;--card:#ffffff;--sunk:#f4f4f5;--border:#e4e4e7;--ink:#18181b;--body:#52525b;--muted:#636369;--btn-bg:#18181b;--btn-ink:#fafafa}
+@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#111113;--sunk:#18181b;--border:#27272a;--ink:#f4f4f5;--body:#a1a1aa;--muted:#8b8b94;--btn-bg:#f4f4f5;--btn-ink:#09090b}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 'Inter',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:34rem;margin:0 auto;padding:2.5rem 16px}
+.brand{font:600 1.15rem/1.3 'Noto Serif',Georgia,serif;letter-spacing:-0.02em;margin:0 0 1rem}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.75rem}
+h1{font:400 1.4rem/1.3 'Noto Serif',Georgia,serif;letter-spacing:-0.02em;margin:0 0 1rem}
+p{margin:0 0 1rem;color:var(--body)}.q{white-space:pre-wrap;background:var(--sunk);border:1px solid var(--border);border-radius:8px;padding:.75rem 1rem;color:var(--ink)}
+button{font:500 .9rem/1.3 inherit;padding:.6rem 1.2rem;border:1px solid var(--btn-bg);background:var(--btn-bg);color:var(--btn-ink);border-radius:8px;cursor:pointer}
+.muted{color:var(--muted);font-size:.875rem;margin-bottom:0}
 </style></head><body><main>
+<p class="brand">repose</p>
+<div class="card">
 <h1>{{.Title}}</h1>
 {{if .Question}}<p class="q">{{.Question}}</p>{{end}}
 {{if .Confirm}}<form method="post" action="/v1/questions/reply"><input type="hidden" name="token" value="{{.Token}}"><input type="hidden" name="via" value="{{.Via}}">
-<p><button type="submit">Answer “{{.Answer}}”</button></p></form>{{end}}
+<p><button type="submit">Answer "{{.Answer}}"</button></p></form>{{end}}
 {{if .Unsubscribe}}<form method="post" action="/v1/notify/unsubscribe"><input type="hidden" name="token" value="{{.Token}}">
-<p><button type="submit">Unsubscribe</button></p></form>{{end}}
-<p class="muted">{{.Note}}</p>
+<p><button type="submit">Stop these emails</button></p></form>{{end}}
+{{if .Note}}<p class="muted">{{.Note}}</p>{{end}}
+</div>
 </main></body></html>
 `))
 
@@ -309,7 +316,7 @@ func (s *Server) replyToken(w http.ResponseWriter, r *http.Request) (uuid.UUID, 
 		via = "ntfy"
 	}
 	if s.d.Unsub == nil || s.d.Questions == nil {
-		_ = s.writeReplyPage(w, http.StatusServiceUnavailable, replyView{Title: "Replies are not available", Note: "Answer on the dashboard or with repose reply."})
+		_ = s.writeReplyPage(w, http.StatusServiceUnavailable, replyView{Title: "Replies are not available", Note: "Answer in Workspace or with repose reply."})
 		return uuid.Nil, 0, "", false
 	}
 	id, opt, err := s.d.Unsub.VerifyReply(token, time.Now())
@@ -318,7 +325,7 @@ func (s *Server) replyToken(w http.ResponseWriter, r *http.Request) (uuid.UUID, 
 		return uuid.Nil, 0, "", false
 	}
 	if err != nil {
-		_ = s.writeReplyPage(w, http.StatusBadRequest, replyView{Title: "This link is not valid", Note: "Answer on the dashboard or with repose reply."})
+		_ = s.writeReplyPage(w, http.StatusBadRequest, replyView{Title: "This link is not valid", Note: "Answer in Workspace or with repose reply."})
 		return uuid.Nil, 0, "", false
 	}
 	if ok, retry := s.replies.Allow(id.String()); !ok {

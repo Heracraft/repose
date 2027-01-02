@@ -1,6 +1,8 @@
-{{define "heading"}}Your machines were stopped: a payment failed{{end}}
+{{define "preheader"}}We snapshotted and stopped your machines after 3 days of failed payments.{{end}}
+{{define "heading"}}Your machines stopped: payment failed{{end}}
 {{define "body"}}{{.M.Summary}}
 
-Each machine was snapshotted before it stopped. A payment brings the account back.{{end}}
-{{define "link_label"}}Your plan{{end}}
+We saved a snapshot of each machine before stopping it. Update your card to bring your account back.{{end}}
+{{define "link_label"}}Update billing{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}
+{{define "why"}}About your machines.{{end}}

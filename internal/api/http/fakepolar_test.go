@@ -33,6 +33,11 @@ type fakePolar struct {
 	// checkoutStatus, when set, is what POST /checkouts/ answers, with a
 	// detail that repeats the buyer's email as Polar's validation does.
 	checkoutStatus int
+	// failAllStatus and failDetail, when set, make non-checkout Polar calls
+	// answer that HTTP error with failDetail so tests can verify PolarError
+	// details never reach logs.
+	failAllStatus int
+	failDetail    string
 }
 
 func newFakePolar(t *testing.T) *fakePolar {
@@ -130,6 +135,8 @@ func (f *fakePolar) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == "POST" && r.URL.Path == "/checkouts/" && f.checkoutStatus != 0:
 		f.write(w, f.checkoutStatus, map[string]any{"error": "Unauthorized", "detail": fmt.Sprintf("refused for %v", body["customer_email"])})
+	case f.failAllStatus != 0:
+		f.write(w, f.failAllStatus, map[string]any{"error": "BadRequest", "detail": f.failDetail})
 	case r.Method == "POST" && r.URL.Path == "/checkouts/":
 		id := f.id("chk")
 		f.write(w, 201, map[string]any{"id": id, "status": "open", "url": "https://sandbox.polar.sh/checkout/" + id})

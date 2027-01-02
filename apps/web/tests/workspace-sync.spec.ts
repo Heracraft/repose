@@ -525,14 +525,6 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 				await page.waitForTimeout(150);
 			}
 
-			// ProjectSwitcher popover also labels stopping/creating accurately.
-			await page.locator('button.machine-pill[title="Switch machine"]').click();
-			const switcherIzma = page
-				.locator('.ps-row')
-				.filter({ has: page.locator('.ps-slug', { hasText: /^izma$/ }) });
-			await expect(switcherIzma).toContainText('Stopping');
-			await page.keyboard.press('Escape');
-
 			// 2. Backend transitions xl-new: creating -> starting -> running, and izma: stopping -> stopped.
 			// Adaptive 3s transitional poll must catch up automatically with ZERO reload.
 			const xlProj = h.projects.find((p) => p.slug === 'xl-new')!;

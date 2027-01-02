@@ -339,7 +339,7 @@ func TestMigrateUpDownUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Every migration's down script reverts cleanly all the way to empty.
-	all, err := db.MigrateDown(ctx, pool, 100)
+	all, err := db.MigrateDown(ctx, pool, len(st.Applied))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -42,21 +42,37 @@ type Polar struct {
 const APIVersion = "2026-10"
 
 // PolarError is what Polar answered when it refused a call: the HTTP
-// status, its error type and detail. The token is never in it.
+// status, its error type and detail. The token is never in it, and
+// Error() omits Detail because Polar may echo customer PII (such as the
+// buyer's email) in error detail text.
 type PolarError struct {
 	Status int
 	Type   string
 	Detail string
 }
 
+// safePolarType accepts only short identifier-like error types so an
+// unexpected upstream error string cannot smuggle PII or unbounded text
+// into logs through PolarError.Error().
+func safePolarType(s string) string {
+	if s == "" || len(s) > 64 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			continue
+		}
+		return ""
+	}
+	return s
+}
+
 func (e *PolarError) Error() string {
-	if e.Detail == "" {
-		return fmt.Sprintf("polar: HTTP %d", e.Status)
+	if typ := safePolarType(e.Type); typ != "" {
+		return fmt.Sprintf("polar: %s (HTTP %d)", typ, e.Status)
 	}
-	if e.Type == "" {
-		return fmt.Sprintf("polar: %s (HTTP %d)", e.Detail, e.Status)
-	}
-	return fmt.Sprintf("polar: %s (%s, HTTP %d)", e.Detail, e.Type, e.Status)
+	return fmt.Sprintf("polar: HTTP %d", e.Status)
 }
 
 // IsPolarStatus reports whether err is Polar refusing with that status.
@@ -371,9 +387,9 @@ func (s *Subscription) Interval() string {
 	return ""
 }
 
-// UserID is metadata.user_id when the checkout stamped it, else the
-// customer's external id, which the checkout also set.
-func (s *Subscription) UserID() (uuid.UUID, bool) {
+// MetadataUserID returns the UUID stamped in metadata.user_id, if present
+// and valid.
+func (s *Subscription) MetadataUserID() (uuid.UUID, bool) {
 	if s.Metadata != nil {
 		if v, _ := s.Metadata["user_id"].(string); v != "" {
 			if id, err := uuid.Parse(v); err == nil {
@@ -381,12 +397,27 @@ func (s *Subscription) UserID() (uuid.UUID, bool) {
 			}
 		}
 	}
+	return uuid.Nil, false
+}
+
+// ExternalUserID returns the UUID stamped in customer.external_id, if
+// present and valid.
+func (s *Subscription) ExternalUserID() (uuid.UUID, bool) {
 	if s.Customer != nil && s.Customer.ExternalID != "" {
 		if id, err := uuid.Parse(s.Customer.ExternalID); err == nil {
 			return id, true
 		}
 	}
 	return uuid.Nil, false
+}
+
+// UserID is metadata.user_id when the checkout stamped it, else the
+// customer's external id, which the checkout also set.
+func (s *Subscription) UserID() (uuid.UUID, bool) {
+	if id, ok := s.MetadataUserID(); ok {
+		return id, true
+	}
+	return s.ExternalUserID()
 }
 
 // CancelAt is when a scheduled cancellation takes effect: ends_at, or the

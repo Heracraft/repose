@@ -29,6 +29,15 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "subagent" {
 		os.Exit(runSubagent(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "desk" {
+		os.Exit(runDesk(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "here" {
+		os.Exit(runHere(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "handoff" {
+		os.Exit(runHandoff(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "codex-hook" {
 		os.Exit(workspace.RunCodexHook(os.Args[2:], os.Stdin, os.Stdout))
 	}
@@ -60,7 +69,7 @@ func main() {
 	// A word this program does not know must not start a daemon: an agent that
 	// tried `repose-workspace ls` got a second one, with demo threads (I-2736).
 	if flag.NArg() > 0 {
-		_, _ = fmt.Fprintf(os.Stderr, "repose-workspace: unknown command %q. Run repose-workspace goal --help or repose-workspace subagent --help\n", flag.Arg(0))
+		_, _ = fmt.Fprintf(os.Stderr, "repose-workspace: unknown command %q. Run repose-workspace goal --help, repose-workspace here --help, repose-workspace desk --help or repose-workspace subagent --help\n", flag.Arg(0))
 		os.Exit(2)
 	}
 

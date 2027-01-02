@@ -13,8 +13,11 @@ func TestEachFeatureHasItsRoute(t *testing.T) {
 	m := "/api/v1/machines/" + s.fleet.LocalSlug()
 	routes := map[string][2]string{
 		"agent_logins": {"GET", m + "/agent-logins"},
+		"attention":    {"PUT", m + "/attention"},
 		"batch":        {"POST", m + "/threads/batch"},
+		"desk":         {"GET", m + "/threads/thr-1/desk"},
 		"goals":        {"GET", m + "/goals"},
+		"handoff":      {"PUT", m + "/threads/thr-1/handoff"},
 		"scripts":      {"GET", m + "/scripts"},
 		"stop_port":    {"POST", m + "/ports/3000/stop"},
 		"usage":        {"GET", m + "/usage"},

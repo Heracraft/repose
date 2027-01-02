@@ -1,0 +1,188 @@
+# Mesa guest libvulkan_gfxstream.so bounded LRU idle buffer-view cache (DECISIONS I-3044).
+# Applies on top of mesa-gfxstream-ring-lockfree.patch.
+#
+# Replaces drop-new-at-4096 behavior in IdleBufferViews with O(1) oldest-first
+# eviction destroying evicted handles outside the cache mutex, preventing stale
+# views from pinning subsequent vkCreateBufferView calls to host round trips.
+# SPDX-License-Identifier: MIT
+
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 683b548..5e0e048 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -36,11 +36,14 @@
+ #include <array>
+ #include <atomic>
+ #include <chrono>
++#include <list>
++#include <mutex>
+ #include <random>
+ #include <set>
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <vector>
+ 
+ #ifdef HAVE_PERFETTO
+ #include "util/perf/u_perfetto.h"
+@@ -201,22 +204,72 @@ struct CommandBufferPendingDescriptorSets {
+ 
+ // Creating a buffer view is a round trip to the host. Applications that suballocate their dynamic
+ // buffers create the same views again and again, so a destroyed view is kept for the next request
+-// that describes it, until its buffer is destroyed.
+-struct IdleBufferViews {
++// that describes it, until its buffer is destroyed or newer idle views take its place.
++class IdleBufferViews {
++   public:
++    using Key = gfxstream_vk_buffer_view_key;
++
++    // Returns VK_NULL_HANDLE if no idle view fits.
++    VkBufferView take(VkBuffer buffer, const Key& key) {
++        auto views = mByBuffer.find(buffer);
++        if (views == mByBuffer.end()) return VK_NULL_HANDLE;
++        auto it = views->second.find(key);
++        if (it == views->second.end()) return VK_NULL_HANDLE;
++        VkBufferView view = it->second->view;
++        mOldestFirst.erase(it->second);
++        views->second.erase(it);
++        return view;
++    }
++
++    // Returns false if an idle view with the same key exists. Otherwise keeps the view, and returns
++    // in |evicted| a view that the caller has to destroy, if there is one.
++    bool keep(VkBuffer buffer, const Key& key, VkBufferView view, VkBufferView* evicted) {
++        auto [it, added] = mByBuffer[buffer].try_emplace(key);
++        if (!added) return false;
++        it->second = mOldestFirst.insert(mOldestFirst.end(), {buffer, key, view});
++        if (mOldestFirst.size() > kMaxCount) {
++            const Idle oldest = mOldestFirst.front();
++            mOldestFirst.pop_front();
++            mByBuffer.find(oldest.buffer)->second.erase(oldest.key);
++            *evicted = oldest.view;
++        }
++        return true;
++    }
++
++    // Returns the idle views of a buffer that goes away.
++    std::vector<VkBufferView> takeAll(VkBuffer buffer) {
++        std::vector<VkBufferView> result;
++        auto views = mByBuffer.find(buffer);
++        if (views == mByBuffer.end()) return result;
++        for (const auto& [key, idle] : views->second) {
++            result.push_back(idle->view);
++            mOldestFirst.erase(idle);
++        }
++        mByBuffer.erase(views);
++        return result;
++    }
++
++    std::mutex lock;
++
++   private:
++    struct Idle {
++        VkBuffer buffer;
++        Key key;
++        VkBufferView view;
++    };
+     struct KeyHash {
+-        size_t operator()(const gfxstream_vk_buffer_view_key& key) const {
++        size_t operator()(const Key& key) const {
+             uint64_t h = key.offset * 0x9e3779b97f4a7c15ull;
+             h = (h ^ (h >> 32) ^ key.range) * 0x9e3779b97f4a7c15ull;
+             h = (h ^ (h >> 32) ^ key.format ^ (key.usage << 32)) * 0x9e3779b97f4a7c15ull;
+             return static_cast<size_t>(h ^ (h >> 32));
+         }
+     };
+-    using Views = std::unordered_map<gfxstream_vk_buffer_view_key, VkBufferView, KeyHash>;
+     static constexpr size_t kMaxCount = 4096;
+ 
+-    std::mutex lock;
+-    std::unordered_map<VkBuffer, Views> byBuffer;
+-    size_t count = 0;
++    std::list<Idle> mOldestFirst;
++    std::unordered_map<VkBuffer, std::unordered_map<Key, std::list<Idle>::iterator, KeyHash>>
++        mByBuffer;
+ };
+ 
+ static IdleBufferViews sIdleBufferViews;
+@@ -6295,19 +6348,14 @@ void ResourceTracker::on_vkDestroyBuffer(void* context, VkDevice device, VkBuffe
+                                          const VkAllocationCallbacks* pAllocator) {
+     VkEncoder* enc = (VkEncoder*)context;
+ 
+-    IdleBufferViews::Views idle;
++    std::vector<VkBufferView> idle;
+     if (buffer != VK_NULL_HANDLE) {
+         std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
+         // From here on, destroying a view of this buffer does not keep it.
+         gfxstream_vk_buffer_from_handle(buffer)->alive.reset();
+-        auto it = sIdleBufferViews.byBuffer.find(buffer);
+-        if (it != sIdleBufferViews.byBuffer.end()) {
+-            idle = std::move(it->second);
+-            sIdleBufferViews.count -= idle.size();
+-            sIdleBufferViews.byBuffer.erase(it);
+-        }
++        idle = sIdleBufferViews.takeAll(buffer);
+     }
+-    for (const auto& [key, view] : idle) {
++    for (VkBufferView view : idle) {
+         enc->vkDestroyBufferView(device, view, nullptr, true /* do lock */);
+     }
+ 
+@@ -6333,15 +6381,10 @@ VkResult ResourceTracker::on_vkCreateBufferView(void* context, VkResult, VkDevic
+ 
+     if (reusable) {
+         std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
+-        auto views = sIdleBufferViews.byBuffer.find(pCreateInfo->buffer);
+-        if (views != sIdleBufferViews.byBuffer.end()) {
+-            auto it = views->second.find(key);
+-            if (it != views->second.end()) {
+-                *pView = it->second;
+-                views->second.erase(it);
+-                --sIdleBufferViews.count;
+-                return VK_SUCCESS;
+-            }
++        VkBufferView idle = sIdleBufferViews.take(pCreateInfo->buffer, key);
++        if (idle != VK_NULL_HANDLE) {
++            *pView = idle;
++            return VK_SUCCESS;
+         }
+     }
+ 
+@@ -6359,19 +6402,26 @@ VkResult ResourceTracker::on_vkCreateBufferView(void* context, VkResult, VkDevic
+ void ResourceTracker::on_vkDestroyBufferView(void* context, VkDevice device,
+                                              VkBufferView bufferView,
+                                              const VkAllocationCallbacks* pAllocator) {
++    VkEncoder* enc = (VkEncoder*)context;
+     auto* view = gfxstream_vk_buffer_view_from_handle(bufferView);
+     if (view && view->reusable) {
+-        std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
+-        if (!view->bufferAlive.expired() && sIdleBufferViews.count < IdleBufferViews::kMaxCount &&
+-            sIdleBufferViews.byBuffer[view->buffer].try_emplace(view->key, bufferView).second) {
+-            // Descriptor writes that name the destroyed view must still see that it is gone.
+-            view->alive = std::make_shared<bool>(true);
+-            ++sIdleBufferViews.count;
+-            return;
++        VkBufferView evicted = VK_NULL_HANDLE;
++        bool kept = false;
++        {
++            std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
++            if (!view->bufferAlive.expired() &&
++                sIdleBufferViews.keep(view->buffer, view->key, bufferView, &evicted)) {
++                // Descriptor writes that name the destroyed view must still see that it is gone.
++                view->alive = std::make_shared<bool>(true);
++                kept = true;
++            }
+         }
++        if (evicted != VK_NULL_HANDLE) {
++            enc->vkDestroyBufferView(device, evicted, nullptr, true /* do lock */);
++        }
++        if (kept) return;
+     }
+ 
+-    VkEncoder* enc = (VkEncoder*)context;
+     enc->vkDestroyBufferView(device, bufferView, pAllocator, true /* do lock */);
+ }
+ 
+-- 
+2.43.0
+

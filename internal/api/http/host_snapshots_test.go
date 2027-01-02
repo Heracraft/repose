@@ -83,3 +83,44 @@ func TestRemovingAnOwnHostTakesItsSnapshots(t *testing.T) {
 		t.Fatalf("after re-add: %v", row)
 	}
 }
+
+func TestSnapshotsHTTPIncludesFormatAndUploadedBytes(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-inc-http", "inchttp")
+	uid := e.exempt(t, "sub-inc-http")
+	pid := store.NewID()
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into projects (id, user_id, name, slug, class, state, volume_bytes)
+		values ($1, $2, 'inc', 'inc', 'small', 'running', 1024)`, pid, uid); err != nil {
+		t.Fatal(err)
+	}
+	legacyID := store.NewID()
+	chunkedID := store.NewID()
+	t1 := time.Now().Add(-2 * time.Hour)
+	t2 := time.Now().Add(-time.Hour)
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into snapshots (id, project_id, blob_path, bytes, reason, taken_at)
+		values ($1, $2, $3, 1000, 'manual', $4)`, legacyID, pid, uid+"/"+pid.String()+"/1.img.zst", t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into snapshots (id, project_id, blob_path, bytes, reason, taken_at, format, uploaded_bytes)
+		values ($1, $2, $3, 500, 'scheduled', $4, 'chunked-v1', 65536)`, chunkedID, pid, uid+"/"+pid.String()+"/2.img.zst", t2); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/snapshots", "/projects/" + pid.String() + "/snapshots"} {
+		res := e.do(t, tok, "GET", path, nil)
+		if res.status != 200 || len(res.list) != 2 {
+			t.Fatalf("GET %s: %d %s", path, res.status, res.raw)
+		}
+		newest := res.list[0].(map[string]any)
+		if newest["id"] != chunkedID.String() || newest["format"] != "chunked-v1" || newest["uploaded_bytes"] != float64(65536) {
+			t.Fatalf("GET %s newest = %+v, want format=chunked-v1 uploaded_bytes=65536", path, newest)
+		}
+		oldest := res.list[1].(map[string]any)
+		if oldest["id"] != legacyID.String() || oldest["format"] != "extents" {
+			t.Fatalf("GET %s oldest = %+v, want format=extents", path, oldest)
+		}
+		if _, hasUploaded := oldest["uploaded_bytes"]; hasUploaded {
+			t.Fatalf("GET %s oldest unexpectedly included uploaded_bytes: %+v", path, oldest)
+		}
+	}
+}

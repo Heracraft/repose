@@ -1040,7 +1040,7 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 		res.Outcome, res.Reason = "skipped", SkipNotRunning
 		return res
 	}
-	if m.onArriving(id) {
+	if m.onArriving(id) || m.onNBD(id) {
 		res.Outcome, res.Reason = "skipped", SkipArriving
 		return res
 	}

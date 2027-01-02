@@ -1,8 +1,10 @@
 Your projects hold more than your plan's disk
 
-Your projects hold 112.4 GB and Solo has 100 GB of disk. Your machines keep running and starting. Creating and restoring projects, and growing a disk, are refused until they hold less.
+Your projects hold 112.4 GB, and Solo includes 100 GB of disk. Your machines keep running and starting, and you can create projects, restore snapshots, or grow disks again once you free space or upgrade.
 
-Your plan: https://repose.run/billing
+Upgrade your plan: https://repose.run/billing
+
+Open Workspace: https://repose.run/workspace
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

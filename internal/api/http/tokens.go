@@ -32,6 +32,7 @@ var tokenRouteScope = map[string]string{
 	"GET /v1/me/config/revisions":                 tokens.ScopeRead,
 	"GET /v1/me/secrets":                          tokens.ScopeRead,
 	"GET /v1/hosts":                               tokens.ScopeRead,
+	"GET /v1/hosts/storage":                       tokens.ScopeRead,
 	"GET /v1/hosts/{id}/ops/{op_id}":              tokens.ScopeRead,
 	"GET /v1/projects":                            tokens.ScopeRead,
 	"GET /v1/projects/destroyed":                  tokens.ScopeRead,
@@ -145,6 +146,9 @@ var tokenNever = map[string]string{
 	"POST /v1/billing/cloud-trial":                   "billing",
 	"POST /v1/billing/waitlist":                      "billing",
 	"POST /v1/hosts":                                 "your hosts",
+	"PUT /v1/hosts/storage":                          "your hosts",
+	"POST /v1/hosts/storage/test":                    "your hosts",
+	"DELETE /v1/hosts/storage":                       "your hosts",
 	// A connector is a credential to the owner's providers, and a grant
 	// is the owner's approval: a token that could make either would let
 	// an agent approve itself (DECISIONS I-1852).

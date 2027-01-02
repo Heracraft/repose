@@ -717,6 +717,17 @@ describe('a delegated child of a goal’s thread (I-2645)', () => {
 		expect(goalState(g(), busy).waiting).toBe(1);
 		expect(goalWaiting(g(), busy, []).asking.map((t) => t.id)).toEqual(['w1']);
 	});
+
+	it('ignores parent-managed subagent tool approvals (I-3050)', () => {
+		const threads = [thread('lead'), thread('w1', { status: 'working' }), child({ status: 'working' })];
+		const parentOwned = approval('a-pm', 'kid', {
+			kind: 'tool_exec',
+			parent_managed: true,
+			approver_thread_id: 'w1'
+		});
+		expect(goalState(g(), threads, [], { approvals: [parentOwned] }).kind).toBe('working');
+		expect(goalWaiting(g(), threads, [parentOwned]).count).toBe(0);
+	});
 });
 
 describe('non-code verification proofs, repo inference, and attention sort', () => {

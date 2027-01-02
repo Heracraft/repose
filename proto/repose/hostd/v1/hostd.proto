@@ -275,6 +275,13 @@ message Hello {
   string region = 19;
   string sku = 20;
   string cpu_model = 21;
+  // Owned-host local SSH edge (DECISIONS I-3041): private LAN and VPN
+  // ip:port endpoints hostd currently listens on (RFC1918, CGNAT/Tailscale,
+  // IPv6 ULA only, never 0.0.0.0 or public IPs) and hostd's OpenSSH host
+  // public key for api to certify as <host-id>.host.repose. Ignored on
+  // fleet hosts; empty from older hostd binaries.
+  repeated string local_addrs = 37;
+  string local_edge_ssh_pub = 38;
 }
 
 // UpdateReport is repose-hostd-update's last-result.json (DECISIONS
@@ -327,6 +334,9 @@ message Heartbeat {
   string voice_choice = 34;
   string voice_model = 35;
   bool voice_ready = 36;
+  // Hello's local_addrs, updated on DHCP or VPN interface changes
+  // (DECISIONS I-3041). Ignored on fleet hosts.
+  repeated string local_addrs = 37;
 }
 
 message Secret { string name = 1; bytes value = 2; }
@@ -534,6 +544,13 @@ message StopGuest {
   // frozen, stop snapshots the already-synced volume and discards the
   // encrypted rest save without thawing the VM first.
   bool discard_rest_save = 4;
+  // prev_blob_path (DECISIONS I-3046): newest live snapshot blob path for
+  // incremental chunk index seeding when hostd has no local index.
+  string prev_blob_path = 5;
+  // use_remote_store (DECISIONS I-3046): on an owned host with a remote
+  // snapshot store, upload the stop snapshot through PresignSnapshot instead
+  // of local FileBlob.
+  bool use_remote_store = 6;
 }
 message DestroyGuest { string guest_id = 1; bool keep_volume = 2; }
 message ResizeVolume { string guest_id = 1; uint64 new_bytes = 2; }
@@ -594,7 +611,16 @@ message Build {
 // BuildLog under this command_id. An erofs guest's base never changes
 // here: a new base is a StartGuest's base_image.
 message ApplyConfig { string guest_id = 1; string system_closure = 2; bool force_reboot = 3; MenuSpec menu = 4; }
-message Snapshot { string guest_id = 1; string reason = 2; }
+message Snapshot {
+  string guest_id = 1;
+  string reason = 2;
+  // prev_blob_path (DECISIONS I-3046): newest live snapshot blob path for
+  // incremental chunk index seeding when hostd has no local index.
+  string prev_blob_path = 3;
+  // use_remote_store (DECISIONS I-3046): on an owned host with a remote
+  // snapshot store, upload through PresignSnapshot instead of local FileBlob.
+  bool use_remote_store = 4;
+}
 message Restore {
   string project_id = 1;
   string guest_id = 2;
@@ -632,6 +658,10 @@ message Restore {
   repeated ConnectorDelivery connectors = 22;
   // Whether the restored guest boots with virtualized Apple Silicon GPU.
   bool gpu = 23;
+  // use_remote_store (DECISIONS I-3046): on an owned host restoring a
+  // snapshot kept in a remote snapshot store, download through PresignSnapshot
+  // instead of local FileBlob.
+  bool use_remote_store = 24;
 }
 // RestoreClone names the volume a Restore copies on the host itself.
 // point_id (32 hex digits) names the moment: the first Restore of a fork
@@ -791,7 +821,23 @@ message Command {
     SetHostVoice set_host_voice = 47;   // DECISIONS I-2819
     VoiceWarm voice_warm = 48;          // DECISIONS I-2819
     VoiceTranscribe voice_transcribe = 49; // DECISIONS I-2819
+    SyncLocalEdge sync_local_edge = 50; // DECISIONS I-3041
   }
+}
+
+// SyncLocalEdge delivers the account-scoped SSH verification state and signed
+// <host-id>.host.repose host certificate to an owned host advertising
+// "local_edge" (DECISIONS I-3041). Pushed on Hello and whenever a user
+// certificate of the owning account is revoked.
+message SyncLocalEdge {
+  bool enabled = 1;
+  string user_ca_pub = 2;
+  string host_ca_pub = 3;
+  string host_cert = 4;
+  string owner_id = 5;
+  string owner_handle = 6;
+  repeated int64 revoked_serials = 7;
+  int64 synced_at = 8;
 }
 
 // PrefetchBase asks an erofs host to warm base_image into its local image
@@ -1008,7 +1054,26 @@ message VmSize { uint32 vcpus = 1; uint64 mem_mib = 2; uint32 full_vcpus = 3; ui
 // be written (`<code>: <message>`, hostd's words; DECISIONS I-1636): the
 // stop is ok, the guest is stopped with its volume intact, and there is no
 // blob. Empty from a hostd before it, which failed the whole stop instead.
-message StopResult { string snapshot_id = 1; string blob_path = 2; uint64 bytes = 3; string sha256 = 4; string base_version = 5; string snapshot_error = 6; bool power_cut = 7; }
+// SnapshotPackInfo identifies one content-addressed pack blob referenced by a
+// chunked incremental snapshot manifest (DECISIONS I-3046).
+message SnapshotPackInfo {
+  string blob_path = 1;
+  uint64 bytes = 2;
+  string sha256 = 3;
+}
+message StopResult {
+  string snapshot_id = 1;
+  string blob_path = 2;
+  uint64 bytes = 3;
+  string sha256 = 4;
+  string base_version = 5;
+  string snapshot_error = 6;
+  bool power_cut = 7;
+  string format = 8;
+  uint64 uploaded_bytes = 9;
+  uint64 logical_bytes = 10;
+  repeated SnapshotPackInfo packs = 11;
+}
 message BuildResult { string system_closure = 1; uint64 closure_bytes = 2; bool kernel_changed = 3; }
 message ApplyResult { bool rebooted = 1; bool reboot_required = 2; }
 // StartResult says which system a started guest runs. failed_closure is
@@ -1036,7 +1101,18 @@ message StartResult {
   VmSize vm = 9;
   optional bool names_failed = 10;  // as CreateResult's
 }
-message SnapshotResult { string snapshot_id = 1; string blob_path = 2; uint64 bytes = 3; string sha256 = 4; string base_version = 5; }  // sha256: hex SHA-256 of the uploaded blob (I-462); base_version as StopResult's (I-1458)
+message SnapshotResult {
+  string snapshot_id = 1;
+  string blob_path = 2;
+  uint64 bytes = 3;
+  string sha256 = 4;
+  string base_version = 5;
+  string format = 6;
+  uint64 uploaded_bytes = 7;
+  uint64 logical_bytes = 8;
+  bool unchanged = 9;
+  repeated SnapshotPackInfo packs = 10;
+}  // sha256: hex SHA-256 of the uploaded blob (I-462); base_version as StopResult's (I-1458); chunked fields (I-3046)
 // PauseResult answers a PauseGuest. paused is false with why_not set
 // when the guest was not paused for a reason that is not a failure: it
 // has a command in flight, it is already paused, the host is going down,
@@ -1261,7 +1337,19 @@ message AgentQuestion {
 // resting_tier is "paused" or "frozen" when resting is true, empty when
 // resting is false or from a hostd older than I-2098.
 message GuestResting { string guest_id = 1; bool resting = 2; int64 at = 3; string reason = 4; string resting_tier = 5; }
-message SnapshotDone { string guest_id = 1; string snapshot_id = 2; string blob_path = 3; uint64 bytes = 4; string sha256 = 5; string base_version = 6; }  // base_version as StopResult's (I-1458)
+message SnapshotDone {
+  string guest_id = 1;
+  string snapshot_id = 2;
+  string blob_path = 3;
+  uint64 bytes = 4;
+  string sha256 = 5;
+  string base_version = 6;
+  string format = 7;
+  uint64 uploaded_bytes = 8;
+  uint64 logical_bytes = 9;
+  bool unchanged = 10;
+  repeated SnapshotPackInfo packs = 11;
+}  // base_version as StopResult's (I-1458); chunked fields (I-3046)
 // HostWarning is a host or guest health condition for the operator. A
 // guest's carries guest_id; an `oom` one also carries the killed process
 // (only [A-Za-z0-9._-], at most 15 bytes, empty when unknown), the kills
@@ -1336,7 +1424,18 @@ message Event {
     ConnectorAuthFailed connector_auth_failed = 18; // DECISIONS I-1850
     GuestLayer guest_layer = 19; // DECISIONS I-2688
     GuestAgentPacks guest_agent_packs = 20; // DECISIONS I-2777
+    LocalSession local_session = 21; // DECISIONS I-3041
   }
+}
+
+// LocalSession reports a direct LAN/VPN SSH relay open or close on an owned
+// host so idle rest tracking and dashboard status stay accurate (DECISIONS
+// I-3041). The api verifies that project_id is placed on the reporting host.
+message LocalSession {
+  string project_id = 1;
+  uint64 cert_serial = 2;
+  string session_id = 3;
+  bool opened = 4;
 }
 
 // GetParkPublicKeyRequest fetches the RSA public key used by fleet hosts to

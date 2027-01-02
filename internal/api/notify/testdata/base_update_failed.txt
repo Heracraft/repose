@@ -2,9 +2,13 @@ todo-app: base update failed
 
 Platform base 2026.09.27.1 did not build with your configuration; the machine stays on 2026.09.20.3. See the build log on the dashboard.
 
-Attach from your laptop
-  repose attach --project todo-app
+View build log: https://repose.run/projects/01a0c14a-f7e3-7926-be1c-75e7728878a1
+
+Open in Workspace: https://repose.run/workspace/todo-app
+
+Or open in your terminal
+  repose attach todo-app
 
 --
-repose. Open the dashboard: https://repose.run
-About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

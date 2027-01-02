@@ -1,13 +1,13 @@
 Google Chat notifications stopped
 
-Google refused the webhook of space AAAAx1yZ on 12 October 2026 at 09:30 UTC. It was deleted, or the space removed it.
+Google refused the webhook for space AAAAx1yZ on 12 October 2026 at 09:30 UTC. Someone deleted it or removed it from the space.
 
-repose sends nothing to Google Chat until you save a new webhook URL or a test message gets through.
-
-Save a new webhook
-  repose notify set --gchat 'URL'
+We stop sending to Google Chat until you save a new webhook URL or a test message goes through.
 
 Notification settings: https://repose.run/settings/notifications
 
+Or save a new webhook from your terminal
+  repose notify set --gchat 'URL'
+
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

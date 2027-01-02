@@ -198,9 +198,11 @@ export interface ThreadFact {
 
 function hasPending(thread: Pick<ThreadSummary, 'id' | 'machine'>, approvals: readonly PendingApproval[]): boolean {
 	// A child's approval may arrive under its parent's id, with the child named beside it.
+	// Parent-managed subagent tool approvals belong to the parent agent, not the user (I-3050).
 	return approvals.some(
 		(a) =>
 			a.status === 'pending' &&
+			!a.parent_managed &&
 			a.machine === thread.machine &&
 			(a.thread_id === thread.id || a.subagent_thread_id === thread.id)
 	);
@@ -260,7 +262,15 @@ export function goalWaiting<T extends GoalThread>(
 	const seen = new Set<string>();
 	const open = approvals
 		.filter((a) => {
-			if (a.status !== 'pending' || a.machine !== goal.machine || !ids.has(a.thread_id) || seen.has(a.id)) return false;
+			if (
+				a.status !== 'pending' ||
+				a.parent_managed ||
+				a.machine !== goal.machine ||
+				!ids.has(a.thread_id) ||
+				seen.has(a.id)
+			) {
+				return false;
+			}
 			seen.add(a.id);
 			return true;
 		})
@@ -399,7 +409,7 @@ export function goalState(
 		const rt = goal.runtime;
 		const ids = new Set(goal.thread_ids);
 		const clientPendingApprovals = approvals.filter(
-			(a) => a.status === 'pending' && a.machine === goal.machine && ids.has(a.thread_id)
+			(a) => a.status === 'pending' && !a.parent_managed && a.machine === goal.machine && ids.has(a.thread_id)
 		).length;
 		const waiting = Math.max(rt.waiting_count, clientPendingApprovals);
 		const working = rt.working_count + rt.queued_count;

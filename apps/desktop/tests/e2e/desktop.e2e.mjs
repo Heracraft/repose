@@ -746,7 +746,7 @@ async function main() {
 					`Group lost frozen dogfood-b key: ${JSON.stringify(coreGroup.thread_keys)}`
 				);
 
-				// Verify owner scenario (I-2764): New thread -> pick frozen dogfood-b via header machine dropdown
+				// Verify owner scenario (I-2764): New thread -> pick frozen dogfood-b from the palette
 				// WITHOUT clicking Thaw -> type prompt & press Enter -> pre-thaws + queues send behind thaw showing
 				// "Thawing dogfood-b…" (never premature "Working" and zero "Restart machine to enable Workspace" flash,
 				// even across post-wake 503 workspace_dial_failed settle blips).
@@ -771,12 +771,12 @@ async function main() {
 					timeout: 8_000
 				});
 
-				// Switch to frozen dogfood-b from TopHeader machine dropdown without clicking Thaw
-				const switcherPill = page.locator('button.machine-pill[title="Switch machine"]').first();
-				await switcherPill.waitFor({ state: 'visible', timeout: 8_000 });
-				await switcherPill.click();
+				// Switch to frozen dogfood-b without clicking Thaw. The header has no machine dropdown
+				// (I-2769): the palette moves a thread you have not sent.
+				await page.keyboard.press('Control+k');
+				await page.locator('input[aria-label="Search workspace"]').fill('dogfood-b');
 				const dogfoodBOption = page
-					.locator('[role="menuitemradio"]', { hasText: 'dogfood-b' })
+					.locator('.ws-palette-row', { hasText: /^\s*dogfood-b/ })
 					.first();
 				await dogfoodBOption.waitFor({ state: 'visible', timeout: 8_000 });
 				await dogfoodBOption.click();
@@ -786,7 +786,7 @@ async function main() {
 				assert.equal(
 					fakeCloud.getStats().wakes,
 					0,
-					'Expected selecting frozen dogfood-b in ProjectSwitcher not to wake before typing/sending'
+					'Expected selecting frozen dogfood-b not to wake before typing/sending'
 				);
 
 				// Type prompt (triggers background pre-thaw) and immediately press Enter while thawing

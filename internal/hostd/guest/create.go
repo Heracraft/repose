@@ -381,8 +381,9 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 			return m.fail(g, stepRunner, err)
 		}
 		// What an earlier start on part of an image left says nothing about
-		// this one (onArriving).
+		// this one (onArriving / onNBD).
 		_ = os.Remove(filepath.Join(dir, basedisk.RootNode))
+		_ = os.Remove(filepath.Join(dir, basedisk.RootSocket))
 		if b.Arriving {
 			if b, bundle.RootDev, err = m.arrivingRoot(ctx, g, dir, b); err != nil {
 				return m.fail(g, stepRunner, err)

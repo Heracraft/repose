@@ -100,6 +100,17 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&gotDelegate)
 		_, _ = w.Write([]byte(`{"thread_id":"thr-abc123","peer_id":"p1234567890","name":"worker","title":"Worker","role":"builder","agent":"codex","access_mode":"full","status":"working","subagent":true,"subscribed":true}`))
 	})
+	var gotManage struct {
+		Target     string `json:"target"`
+		Action     string `json:"action"`
+		AccessMode string `json:"access_mode"`
+		ApprovalID string `json:"approval_id"`
+		Scope      string `json:"scope"`
+	}
+	mux.HandleFunc("POST /relay/subagent/manage", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotManage)
+		_, _ = w.Write([]byte(`{"thread_id":"thr-abc123","action":"set_mode","access_mode":"full","status":"working"}`))
+	})
 	call := session(t, guestd(t, mux))
 
 	init := call(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "codex-mcp-client"}})
@@ -108,7 +119,7 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	}
 	list := call(2, "tools/list", nil)
 	tools := list["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 4 {
+	if len(tools) != 5 {
 		t.Fatalf("tools = %v", tools)
 	}
 	out, isErr := text(t, call(3, "tools/call", map[string]any{"name": "agents_list"}))
@@ -134,6 +145,10 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	out, isErr = text(t, call(6, "tools/call", map[string]any{"name": "delegate_task", "arguments": map[string]any{"agent": "codex", "prompt": "fix tests", "role": "builder", "new_worktree": true}}))
 	if isErr || !strings.Contains(out, `"thread_id":"thr-abc123"`) || gotDelegate.Agent != "codex" || gotDelegate.Role != "builder" || !gotDelegate.NewWorktree || gotDelegate.TopLevel || gotDelegate.Notify != nil {
 		t.Fatalf("delegate_task = %q (err=%v), gotDelegate=%+v", out, isErr, gotDelegate)
+	}
+	out, isErr = text(t, call(60, "tools/call", map[string]any{"name": "manage_subagent", "arguments": map[string]any{"target": "thr-abc123", "action": "set_mode", "access_mode": "full"}}))
+	if isErr || !strings.Contains(out, `"access_mode":"full"`) || gotManage.Target != "thr-abc123" || gotManage.Action != "set_mode" || gotManage.AccessMode != "full" {
+		t.Fatalf("manage_subagent = %q (err=%v), gotManage=%+v", out, isErr, gotManage)
 	}
 	// agent_spawn was completely renamed to delegate_task (DECISIONS I-2645).
 	out, isErr = text(t, call(7, "tools/call", map[string]any{"name": "agent_spawn", "arguments": map[string]any{"prompt": "hi"}}))

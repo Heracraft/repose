@@ -2,6 +2,7 @@ package guest
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -132,6 +133,45 @@ func TestMachineOnAnArrivingImage(t *testing.T) {
 	argv, _ = h.unitOf(gid1)
 	if !slices.ContainsFunc(argv, func(a string) bool { return strings.Contains(a, "path="+filepath.Join(p.dir, baseimg.RootfsFile)+",") }) {
 		t.Errorf("the next start does not read the file: %v", argv)
+	}
+}
+
+// On a Mac, once the image is whole, a VM started on NBD still keeps root.nbd
+// until it stops. Idle pause works, while freeze and park are refused until
+// its next cold start removes root.nbd (DECISIONS I-2694).
+func TestMacNBDRootSaveGuard(t *testing.T) {
+	shortGuests, err := os.MkdirTemp("/tmp", "g-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortGuests) })
+	h, p, c := arrivingHarness(t, func(cfg *Config) { cfg.GuestsDir = shortGuests })
+	h.mustOK(cmd(c))
+	// Simulate Mac root.nbd socket beside root.img.
+	sock := filepath.Join(h.m.guestDir(gid1), basedisk.RootSocket)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen %s: %v", sock, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	p.whole(t)
+
+	// Image is whole: pause succeeds, freeze and park stay refused while root.nbd exists.
+	if r := h.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1})).GetFreeze(); r.Frozen || r.WhyNot != whyImageArriving {
+		t.Errorf("freeze while root.nbd exists: %+v", r)
+	}
+	if r := h.m.parkGuest(t.Context(), gid1, ParkOperator, time.Time{}); r.Outcome != "skipped" || r.Reason != SkipArriving {
+		t.Errorf("park while root.nbd exists: %+v", r)
+	}
+	h.pauseOK(gid1)
+	h.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1}))
+
+	// Cold restart clears root.nbd so freeze/park are no longer blocked by NBD.
+	h.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1}))
+	_ = ln.Close()
+	h.mustOK(cmd(&hostdv1.StartGuest{GuestId: gid1}))
+	if basedisk.OnNBD(h.m.guestDir(gid1)) {
+		t.Fatal("root.nbd still present after cold restart on whole image")
 	}
 }
 

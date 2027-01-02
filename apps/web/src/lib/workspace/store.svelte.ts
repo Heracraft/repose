@@ -10,6 +10,7 @@ import { usageAccounts } from './usageAccounts.svelte';
 import { goalsClient } from './goalsClient.svelte';
 import { threadHistory } from './threadHistory.svelte';
 import { forgetScroll, scrollKey } from './scrollMemory';
+import { deskTabs, MAX_DESK_FILES, type Desk } from './deskTabs.svelte';
 import { goalUiState } from './goalUiState.svelte';
 import { shortcutPrefs } from './shortcutPrefs.svelte';
 
@@ -1016,6 +1017,9 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		access_mode: detail.access_mode,
 		bucket: detail.bucket,
 		status: detail.status,
+		desk_unseen: detail.desk_unseen,
+		outcome: detail.outcome,
+		handoff: detail.handoff,
 		status_line: detail.status_line,
 		waiting_background: Boolean(detail.waiting_background),
 		pinned: detail.pinned,
@@ -3039,7 +3043,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			...this.#fleetPendingApprovals
 		];
 		for (const item of sources) {
-			if (item.status !== 'pending' || seen[item.id]) continue;
+			if (item.status !== 'pending' || item.parent_managed || seen[item.id]) continue;
 			seen[item.id] = true;
 			out.push(item);
 		}
@@ -3194,7 +3198,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else if (v === 'project') {
 			if (this.#inspectorMode !== 'machine') {
 				const pending =
-					this.#governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
+					this.#governance?.pending_approvals.filter((a) => a.status === 'pending' && !a.parent_managed).length ??
 					this.activeMachine?.pending_approvals ??
 					0;
 				this.#machineInspectorTab = pending > 0 ? 'access' : 'overview';
@@ -5099,7 +5103,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#mobileTab = 'preview';
 				} else if (initial?.inspector === 'machine') {
 					const pending =
-						this.#governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
+						this.#governance?.pending_approvals.filter((a) => a.status === 'pending' && !a.parent_managed).length ??
 						this.activeMachine?.pending_approvals ??
 						0;
 					this.#machineInspectorTab = pending > 0 ? 'access' : 'overview';
@@ -6401,6 +6405,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						(t) => !(t.id === delId && (!delMachine || t.machine === delMachine))
 					);
 					if (delMachine) {
+						deskTabs.forget(delMachine, delId);
 						workspaceThreadCache.removeThread(delMachine, delId);
 						forgetScroll(scrollKey(delMachine, delId));
 						pruneLastOpenThread(delMachine, delId);
@@ -6424,6 +6429,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							this.inspectorMode = null;
 						}
 					}
+				}
+				break;
+			}
+
+			// An agent put something beside a thread, or you looked at it: a count, never a move.
+			case 'desk.updated': {
+				const deskMachine = event.machine || this.#activeMachineSlug;
+				const counts = event.payload as { unseen?: number } | undefined;
+				if (deskMachine && event.thread_id) {
+					deskTabs.noteStaged(deskMachine, event.thread_id, Number(counts?.unseen) || 0);
 				}
 				break;
 			}
@@ -6457,7 +6472,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							: undefined;
 					const approval = sseMachine ? { ...rawApproval, machine: sseMachine } : rawApproval;
 					this.#applyApprovalUpdate(approval);
-					void this.refreshFleet({ passive: true });
+					if (!approval.parent_managed) {
+						void this.refreshFleet({ passive: true });
+					}
 				} else {
 					void this.refreshFleet({ passive: true });
 					void this.refreshThreads();
@@ -7153,21 +7170,28 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const pending = Array.isArray(this.#governance.pending_approvals)
 				? this.#governance.pending_approvals
 				: [];
-			const idx = pending.findIndex((a) => a.id === approval.id);
-			let next = pending;
-			if (idx >= 0) {
-				next = [...pending];
-				next[idx] = approval;
-			} else if (approval.status === 'pending') {
-				next = [...pending, approval];
+			if (approval.parent_managed) {
+				const filtered = pending.filter((a) => a.id !== approval.id);
+				if (filtered.length !== pending.length) {
+					this.#governance = { ...this.#governance, pending_approvals: filtered };
+				}
+			} else {
+				const idx = pending.findIndex((a) => a.id === approval.id);
+				let next = pending;
+				if (idx >= 0) {
+					next = [...pending];
+					next[idx] = approval;
+				} else if (approval.status === 'pending') {
+					next = [...pending, approval];
+				}
+				this.#governance = {
+					...this.#governance,
+					pending_approvals: next
+				};
 			}
-			this.#governance = {
-				...this.#governance,
-				pending_approvals: next
-			};
 		}
 
-		if (approval.status === 'pending') {
+		if (approval.status === 'pending' && !approval.parent_managed) {
 			const idx = this.#fleetPendingApprovals.findIndex((a) => a.id === approval.id);
 			if (idx >= 0) {
 				const next = [...this.#fleetPendingApprovals];
@@ -8678,6 +8702,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.commitSidebarOrg(org, 'structural');
 			}
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
+			deskTabs.rename(machine, tempThreadId, thread.id);
+			deskTabs.keep(machine, thread.id);
 			if (this.#activeThreadId === tempThreadId) {
 				this.#activeMachineSlug = machine;
 				this.#activeThreadId = thread.id;
@@ -8704,6 +8730,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#clearDraftKey(tempDraftKey, { flush: false });
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
+			deskTabs.forget(machine, tempThreadId);
 			const restoredDraft = prevOriginDraft || trimmedPrompt;
 			if (this.#activeThreadId === tempThreadId) {
 				this.#draftNewThread = prevDraftNewThread;
@@ -8789,6 +8816,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!target) {
 			recordLastOpenThread(machine, threadId);
 		}
+		// You wrote in it: its tab stays.
+		deskTabs.keep(machine, threadId);
 
 		if (this.#usesCloudMachineSemantics()) {
 			const mObj = this.#machines.find((m) => m.slug === machine);
@@ -10070,6 +10099,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		if (settled) {
 			pruneLastOpenThread(targetMachine, targetId);
+			// A thread marked done leaves the strip; the turn and the thread are untouched.
+			const neighbourTab = deskTabs.close(targetMachine, targetId);
 			toast('Marked done', {
 				action: {
 					label: 'Undo',
@@ -10084,7 +10115,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					(t) => !t.settled && t.id !== targetId
 				);
 				const next =
-					openThreads.find((t) => t.machine === targetMachine) ?? openThreads[0];
+					(neighbourTab &&
+						openThreads.find(
+							(t) => t.machine === neighbourTab.machine && t.id === neighbourTab.threadId
+						)) ||
+					openThreads.find((t) => t.machine === targetMachine) ||
+					openThreads[0];
 				if (isMobileViewport()) {
 					if (next) {
 						await this.selectThread(next.machine, next.id);
@@ -10629,6 +10665,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		);
 		toast('Deleted');
 		threadHistory.forget(targetMachine, targetId);
+		const neighbourTab = deskTabs.close(targetMachine, targetId);
+		deskTabs.forget(targetMachine, targetId);
 
 		if (
 			this.#matchesSideThread(targetMachine, targetId) ||
@@ -10642,8 +10680,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		if (targetId === this.#activeThreadId && targetMachine === this.#activeMachineSlug) {
 			const openThreads = this.#threads.filter((t) => !t.settled);
+			// The tab beside the one that went takes the centre, as it does on a close.
 			const next =
-				openThreads.find((t) => t.machine === targetMachine) ?? openThreads[0];
+				(neighbourTab &&
+					openThreads.find(
+						(t) => t.machine === neighbourTab.machine && t.id === neighbourTab.threadId
+					)) ||
+				openThreads.find((t) => t.machine === targetMachine) ||
+				openThreads[0];
 			if (next) {
 				await this.selectThread(next.machine, next.id);
 			} else {
@@ -10731,6 +10775,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				workspaceThreadCache.removeThread(t.machine, t.id);
 				forgetScroll(scrollKey(t.machine, t.id));
 				pruneLastOpenThread(t.machine, t.id);
+				deskTabs.forget(t.machine, t.id);
 			}
 			this.#threads = this.#threads.filter((t) => !done.has(`${t.machine}::${t.id}`));
 			for (const machine of touchedMachines) this.#noteLiveThreadIndex(machine);
@@ -10884,6 +10929,115 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	openSharedBrowser(): void {
 		this.openBrowser();
+	}
+
+	// ---------- Desk tabs: what stands beside the centre's thread ----------
+
+	/** You answered in it: its tab stays, and so does the tab you answered a worker from. */
+	#keepAnsweredTab(machine: string, approval: PendingApproval | undefined): void {
+		if (approval?.thread_id) deskTabs.keep(machine, approval.thread_id);
+		if (this.#activeThreadId && machine === this.#activeMachineSlug) {
+			deskTabs.keep(machine, this.#activeThreadId);
+		}
+	}
+
+	/** The dock, the side thread, the file tabs, the Preview target and the shown terminal, as they are. */
+	snapshotDesk(): Omit<Desk, 'terminalOpen'> {
+		const machine = this.#activeMachineSlug;
+		const tabs = this.#openFileTabs.filter((t) => t.machine === machine).slice(-MAX_DESK_FILES);
+		const side = this.#sideThread;
+		const proof = this.#commitProof;
+		const mobile = this.#mobileTab;
+		return {
+			dock: this.#inspectorMode,
+			dockPct: this.#inspectorWidthPct,
+			machinePx: this.#machineInspectorWidthPx,
+			side: side ? { machine: side.machine, threadId: side.threadId, kept: this.#sideThreadPinned } : null,
+			commit: proof ? { ...proof } : null,
+			files: tabs.map((t) => ({
+				path: t.path,
+				worktree: t.worktree,
+				startLine: t.startLine,
+				endLine: t.endLine,
+				viewMode: t.viewMode,
+				isPreview: t.isPreview || undefined
+			})),
+			shownFile: tabs.findIndex((t) => t.id === this.#activeFileTabId),
+			preview: { ...this.#previewTarget },
+			previewPicked: this.#previewPortUserPicked,
+			terminalId: this.#activeTerminalId,
+			phonePanel: mobile === 'preview' || mobile === 'project' ? mobile : undefined
+		};
+	}
+
+	/**
+	 * Puts a tab's desk back beside its thread, in one step and with no motion. Your click on the
+	 * tab asked for this; nothing else calls it. The keyboard stays in the centre.
+	 */
+	applyDesk(desk: Desk): void {
+		const machine = this.#activeMachineSlug;
+		if (!machine) return;
+		if (isMobileViewport()) {
+			// A phone shows one panel at a time: the tab comes back on the one it had up.
+			if (desk.phonePanel === 'preview' || desk.phonePanel === 'project') {
+				this.mobileTab = desk.phonePanel;
+			}
+			return;
+		}
+
+		// A file that is open already keeps its tab, so its view does not load again.
+		const open = this.#openFileTabs.filter((t) => t.machine === machine);
+		const files: OpenFileTab[] = desk.files.slice(0, MAX_DESK_FILES).map((f) => {
+			const had = open.find((t) => t.path === f.path && t.worktree === f.worktree);
+			return {
+				id: had?.id ?? `ft-${++this.#fileTabSeq}`,
+				machine,
+				path: f.path,
+				name: f.path ? fileBaseName(f.path) : fileBaseName(f.worktree || machine || '~'),
+				worktree: f.worktree,
+				isPreview: Boolean(f.isPreview),
+				startLine: f.startLine,
+				endLine: f.endLine,
+				viewMode: f.viewMode,
+				nonce: had?.nonce ?? 1
+			};
+		});
+		this.#openFileTabs = files;
+		this.#activeFileTabId = (files[desk.shownFile] ?? files[0])?.id ?? null;
+
+		this.#inspectorWidthPct = desk.dockPct;
+		this.#machineInspectorWidthPx = desk.machinePx;
+
+		this.#previewTarget = { ...desk.preview };
+		this.#previewPortUserPicked = desk.previewPicked || desk.preview.kind === 'port';
+		if (desk.terminalId) this.#activeTerminalId = desk.terminalId;
+
+		// The side thread belongs to its tab and comes back with it.
+		const side = desk.side;
+		const sideLives =
+			side &&
+			!(side.machine === machine && side.threadId === this.#activeThreadId) &&
+			this.#threads.some((t) => t.machine === side.machine && t.id === side.threadId);
+		if (side && sideLives) {
+			if (!this.#matchesSideThread(side.machine, side.threadId)) {
+				this.openSideThread(side.machine, side.threadId, { pin: side.kept });
+			}
+			this.#sideThreadPinned = side.kept;
+			this.#focusedPane = 'main';
+		} else if (this.#sideThread) {
+			this.#clearSplitThreadState();
+		}
+
+		this.#commitProof = desk.commit && desk.commit.machine === machine ? { ...desk.commit } : null;
+
+		let dock = desk.dock;
+		if (dock === 'file' && files.length === 0) dock = null;
+		if (dock === 'thread' && !this.#sideThread) dock = null;
+		if (dock === 'commit' && !this.#commitProof) dock = null;
+		this.#inspectorFullWidth = false;
+		if (dock !== this.#inspectorMode) this.inspectorMode = dock;
+		if (dock === 'preview') void this.refreshPorts({ fresh: true });
+		else if (dock === 'machine') void this.refreshGovernance();
 	}
 
 	#resetFileViewerForMachineSwitch(): void {
@@ -11156,6 +11310,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				scope
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			// Reconcile fleet, threads and governance in the background so the grant
 			// button responds immediately instead of blocking on slow guest probes.
 			void Promise.allSettled([
@@ -11181,6 +11336,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				kind: 'question'
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			void Promise.allSettled([
 				this.refreshFleet({ passive: true }),
 				this.refreshThreads(),
@@ -11204,6 +11360,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				kind: 'questionnaire'
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			void Promise.allSettled([
 				this.refreshFleet({ passive: true }),
 				this.refreshThreads(),
@@ -11224,6 +11381,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				kind: 'questionnaire'
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			void Promise.allSettled([
 				this.refreshFleet({ passive: true }),
 				this.refreshThreads(),
@@ -11248,6 +11406,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				kind
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			void Promise.allSettled([
 				this.refreshFleet({ passive: true }),
 				this.refreshThreads(),
@@ -11281,6 +11440,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				kind: 'secret'
 			});
 			this.#applyApprovalUpdate(res.approval);
+			this.#keepAnsweredTab(machine, res.approval);
 			void Promise.allSettled([
 				this.refreshFleet({ passive: true }),
 				this.refreshThreads(),

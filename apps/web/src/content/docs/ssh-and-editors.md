@@ -52,6 +52,14 @@ T3 Code and the Codex app connect to `todo-app.repose` over SSH. Like Claude Des
 - **T3 Code:** **Settings** → **Environments** → **Add environment** → **SSH**. [T3 Code on a remote machine](/docs/tutorial-t3-code).
 - **Codex app:** **Settings** → **Connections**. If the machine isn't listed, add the line `Host todo-app.repose` to `~/.ssh/config`.
 
+## Direct LAN and VPN connections
+
+When your laptop shares a local network or VPN (such as Tailscale or WireGuard) with a [host you own](/docs/own-hardware), SSH, `repose attach`, `repose open`, `repose cp`, `repose code`, and Repose Desktop connect to the host on private port `22220`. Away from that network, they fall back to `ssh.repose.run`.
+
+- The host binds private and VPN addresses, never public IP addresses.
+- Set `REPOSE_SSH_DIRECT=off` to route through `ssh.repose.run`.
+- If the host loses its connection to the repose API for more than an hour, direct SSH refuses new connections until the host reconnects.
+
 ## When it doesn't connect
 
 `Could not resolve hostname todo-app.repose` means ssh isn't reading repose's config. Move the line `Include ~/.ssh/repose/config` above the first `Host` or `Match` line in `~/.ssh/config`.

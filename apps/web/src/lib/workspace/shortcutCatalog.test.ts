@@ -16,6 +16,7 @@ const store = vi.hoisted(() => ({
 	activeThread: null as Record<string, unknown> | null,
 	activeGoal: null,
 	activePendingApprovals: [] as unknown[],
+	allPendingApprovals: [] as unknown[],
 	composerAttachments: [],
 	activeMachineSlug: 'todo-app',
 	activeWorktreePath: '/w',
@@ -24,6 +25,7 @@ const store = vi.hoisted(() => ({
 	closeTopOverlay: vi.fn(),
 	openSettings: vi.fn(),
 	closeSettings: vi.fn(),
+	closeGoalList: vi.fn(),
 	cancelTurn: vi.fn(),
 	selectThread: vi.fn(),
 	recallLatestQueued: vi.fn(),
@@ -48,7 +50,8 @@ const store = vi.hoisted(() => ({
 	toggleSettleActiveThread: vi.fn(),
 	adjustChatFontSize: vi.fn(),
 	resetChatFontSize: vi.fn(),
-	showTerminalWindow: vi.fn()
+	showTerminalWindow: vi.fn(),
+	goalListOpen: false
 }));
 const api = vi.hoisted(() => ({ getScripts: vi.fn(), runScript: vi.fn() }));
 vi.mock('./store.svelte', () => ({ workspaceStore: store }));
@@ -57,6 +60,8 @@ vi.mock('./api', () => api);
 vi.mock('$env/dynamic/public', () => ({ env: {} }));
 
 import ShortcutsDialog from './components/shell/ShortcutsDialog.svelte';
+import { deskSession } from './deskSession.svelte';
+import { deskTabs } from './deskTabs.svelte';
 import { matchesShortcut, SHORTCUTS } from './shortcutCatalog';
 import { shortcutPrefs } from './shortcutPrefs.svelte';
 import { bindWorkspaceShortcuts } from './shortcuts';
@@ -129,8 +134,18 @@ beforeEach(async () => {
 	threadHistory.reset();
 	for (const id of ['t1', 't2', 't3']) threadHistory.record('m', id);
 	threadHistory.step(-1);
+	// Nine tabs, the centre on the second, and one closed to open again.
+	store.activeMachineSlug = 'todo-app';
+	deskTabs.reset();
+	for (let i = 1; i <= 9; i += 1) deskTabs.enter('m', `t${i}`, { keep: true });
+	deskTabs.enter('m', 'gone', { keep: true });
+	deskTabs.close('m', 'gone');
+	store.threads.push({ id: 'gone', machine: 'm', bucket: 'active' });
 	store.activeThread = { status: 'working', agent: 'claude', model: 'm', queue: [{}] };
-	store.activePendingApprovals = [{ id: 'a', machine: 'm', kind: 'command' }];
+	store.activePendingApprovals = [
+		{ id: 'a', machine: 'm', thread_id: 't2', kind: 'tool_exec', status: 'pending', created_at: '2026-01-01T00:00:00Z' }
+	];
+	store.allPendingApprovals = [];
 	api.getScripts.mockResolvedValue({
 		scripts: [
 			{ id: 's1', name: 'web', command: 'npm run dev', cwd: 'web', hotkey: '1' },
@@ -155,6 +170,16 @@ afterEach(() => {
 const COMPOSER_LOCAL_IDS = new Set(['send-alternate', 'toggle-follow-up']);
 
 describe('the list of shortcuts', () => {
+	let renamesBefore = 0;
+	const walk = vi.spyOn(deskSession, 'walk').mockReturnValue(true);
+	beforeEach(() => {
+		renamesBefore = deskSession.renameNonce;
+		// The tabs are on machine m, and the centre shows its second one.
+		store.activeMachineSlug = 'm';
+	});
+	afterEach(() => {
+		store.activeMachineSlug = 'todo-app';
+	});
 	const did: Record<string, () => void> = {
 		palette: () => expect(store.paletteOpen).toBe(true),
 		terminal: () => expect(terminal.toggle).toHaveBeenCalled(),
@@ -176,6 +201,17 @@ describe('the list of shortcuts', () => {
 		'thread-forward': () => expect(store.selectThread).toHaveBeenCalledWith('m', 't3'),
 		'settle-thread': () => expect(store.toggleSettleActiveThread).toHaveBeenCalled(),
 		'pin-thread': () => expect(store.togglePinActiveThread).toHaveBeenCalled(),
+		'tab-prev': () => expect(store.selectThread).toHaveBeenCalledWith('m', 't1'),
+		'tab-next': () => expect(store.selectThread).toHaveBeenCalledWith('m', 't3'),
+		'desk-next': () => expect(walk).toHaveBeenCalledWith(1),
+		'desk-prev': () => expect(walk).toHaveBeenCalledWith(-1),
+		'tab-close': () => {
+			expect(deskTabs.has('m', 't2')).toBe(false);
+			expect(store.selectThread).toHaveBeenCalledWith('m', 't3');
+			expect(store.cancelTurn).not.toHaveBeenCalled();
+		},
+		'tab-reopen': () => expect(store.selectThread).toHaveBeenCalledWith('m', 'gone'),
+		'rename-thread': () => expect(deskSession.renameNonce).toBeGreaterThan(renamesBefore),
 		find: () => expect(store.openFindInThread).toHaveBeenCalled(),
 		'match-next': () => expect(store.stepFindInThread).toHaveBeenCalledWith(1),
 		'match-prev': () => expect(store.stepFindInThread).toHaveBeenCalledWith(-1),
@@ -217,6 +253,95 @@ describe('the list of shortcuts', () => {
 		expect(store.toggleInspector).toHaveBeenCalledWith('diff');
 		press('⌘[');
 		expect(store.selectThread).toHaveBeenCalledWith('m', 't1');
+	});
+});
+
+describe('tabs by their place, and keys you bound yourself', () => {
+	const composer = () => document.querySelector<HTMLTextAreaElement>('.composer-input')!;
+	const option = (code: string, key: string, at: EventTarget = document.body) => {
+		const e = new KeyboardEvent('keydown', { key, code, altKey: true, bubbles: true, cancelable: true });
+		at.dispatchEvent(e);
+		return e;
+	};
+	beforeEach(() => {
+		store.activeMachineSlug = 'm';
+	});
+	afterEach(() => {
+		store.activeMachineSlug = 'todo-app';
+		vi.restoreAllMocks();
+	});
+
+	it('goes to the first eight by number, and to the last with nine', () => {
+		option('Digit4', '4');
+		expect(store.selectThread).toHaveBeenLastCalledWith('m', 't4');
+		option('Digit9', '9');
+		expect(store.selectThread).toHaveBeenLastCalledWith('m', 't9');
+		store.selectThread.mockClear();
+		// The centre shows the second one already.
+		option('Digit2', '2');
+		expect(store.selectThread).not.toHaveBeenCalled();
+	});
+
+	it('leaves a number you gave to another action', () => {
+		shortcutPrefs.setOverride('diff', ['⌥4']);
+		option('Digit4', '4');
+		expect(store.selectThread).not.toHaveBeenCalled();
+		expect(store.toggleInspector).toHaveBeenCalledWith('diff');
+	});
+
+	it('closes a tab with your own key, and the old one does nothing', () => {
+		shortcutPrefs.setOverride('tab-close', ['⌘⇧X']);
+		option('KeyW', 'w');
+		expect(deskTabs.has('m', 't2')).toBe(true);
+		press('⌘⇧X');
+		expect(deskTabs.has('m', 't2')).toBe(false);
+	});
+
+	it('renames the shown thread, and leaves the key to a rail row that took it', () => {
+		const before = deskSession.renameNonce;
+		const row = document.body.appendChild(document.createElement('div'));
+		row.addEventListener('keydown', (e) => e.preventDefault());
+		press('F2', row);
+		expect(deskSession.renameNonce).toBe(before);
+		press('F2', composer());
+		expect(deskSession.renameNonce).toBe(before + 1);
+	});
+
+	it('lets a German Mac type [ and ] in the composer', () => {
+		vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+		expect(option('Digit5', '[', composer()).defaultPrevented).toBe(false);
+		expect(option('Digit6', ']', composer()).defaultPrevented).toBe(false);
+		expect(store.selectThread).not.toHaveBeenCalled();
+		// A US Mac prints no such letter with Option: the tab moves.
+		option('BracketRight', '\u2018', composer());
+		expect(store.selectThread).toHaveBeenCalledWith('m', 't3');
+	});
+});
+
+describe('the keys that decide a request', () => {
+	const key = (k: 'Y' | 'N', repeat = false) => {
+		const e = new KeyboardEvent('keydown', {
+			key: k.toLowerCase(),
+			code: `Key${k}`,
+			altKey: true,
+			repeat,
+			bubbles: true,
+			cancelable: true
+		});
+		document.body.dispatchEvent(e);
+		return e;
+	};
+
+	it('decides nothing while a key is held, however long', () => {
+		for (let i = 0; i < 40; i += 1) expect(key('Y', true).defaultPrevented).toBe(true);
+		for (let i = 0; i < 40; i += 1) key('N', true);
+		expect(store.decideApproval).not.toHaveBeenCalled();
+	});
+
+	it('decides once for a press that is then held', () => {
+		key('Y');
+		for (let i = 0; i < 40; i += 1) key('Y', true);
+		expect(store.decideApproval).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -269,6 +394,30 @@ describe('opening the list', () => {
 		composer().blur();
 		press('⌘/');
 		await vi.waitFor(() => expect(document.activeElement).toBe(composer()));
+	});
+});
+
+describe('the next thread that needs you, from a field', () => {
+	const composer = () => document.querySelector<HTMLTextAreaElement>('.composer-input')!;
+
+	it('goes from the composer with a draft in it', () => {
+		store.activeThread = { status: 'idle', agent: 'claude', model: 'm', queue: [] };
+		composer().value = 'half a sentence';
+		expect(press('⌥↓', composer()).defaultPrevented).toBe(true);
+		expect(store.selectThread).toHaveBeenCalledWith('m', 't3');
+		press('⌥↑', composer());
+		expect(store.selectThread).toHaveBeenCalledWith('m', 't1');
+		expect(store.recallLatestQueued).not.toHaveBeenCalled();
+	});
+
+	it('stays put in any other field', () => {
+		const field = document.body.appendChild(document.createElement('input'));
+		expect(press('⌥↓', field).defaultPrevented).toBe(false);
+		const inCard = document.body.appendChild(document.createElement('div'));
+		inCard.className = 'approval-card';
+		inCard.innerHTML = '<textarea class="composer-input"></textarea>';
+		press('⌥↓', inCard.querySelector('textarea')!);
+		expect(store.selectThread).not.toHaveBeenCalled();
 	});
 });
 

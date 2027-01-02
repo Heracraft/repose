@@ -38,6 +38,7 @@ import (
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/localaddr"
 )
 
 // ErrHostNotConnected is returned by Send when the host has no stream.
@@ -102,6 +103,13 @@ type SnapshotPresigner interface {
 	Presign(ctx context.Context, req *hostdv1.PresignSnapshotRequest) (*hostdv1.PresignSnapshotResponse, error)
 }
 
+// BYOPresigner backs HostService.PresignSnapshot for owned hosts using an
+// account-scoped BYO S3-compatible bucket (DECISIONS I-3048). Owned hosts
+// never fall back to SnapshotPresigner.
+type BYOPresigner interface {
+	PresignForStore(ctx context.Context, storeID uuid.UUID, req *hostdv1.PresignSnapshotRequest) (*hostdv1.PresignSnapshotResponse, error)
+}
+
 // Wave 0 extension hooks for WS-D (internal/api/hostmgr/hostfacts.go) to
 // persist provider/region/sku/cpu_model and populate Rotate's resp.Edge
 // without colliding on hostmgr.go (DECISIONS I-2592).
@@ -125,8 +133,11 @@ type Server struct {
 	hostCAPub func() string
 	// parkKey backs GetParkPublicKey and UnwrapParkKey (WS-C; I-2592).
 	parkKey ParkKeyWrapper
-	// snapshotPresigner backs PresignSnapshot (WS-B; I-2592).
+	// snapshotPresigner backs PresignSnapshot for fleet hosts (WS-B; I-2592).
 	snapshotPresigner SnapshotPresigner
+	// byoPresigner backs PresignSnapshot for owned hosts with BYO S3 storage
+	// (DECISIONS I-3048).
+	byoPresigner BYOPresigner
 	// presignUploads tracks server-side upload_id -> (host_id, blob_path)
 	// bindings per Server instance (WS-B; I-2592).
 	presignUploads sync.Map
@@ -155,8 +166,12 @@ func (s *Server) SetHostCAPub(f func() string) { s.hostCAPub = f }
 func (s *Server) SetParkKeyWrapper(w ParkKeyWrapper) { s.parkKey = w }
 
 // SetSnapshotPresigner wires the presigned snapshot backend used by
-// PresignSnapshot (before serving; DECISIONS I-2592).
+// PresignSnapshot for fleet hosts (before serving; DECISIONS I-2592).
 func (s *Server) SetSnapshotPresigner(p SnapshotPresigner) { s.snapshotPresigner = p }
+
+// SetBYOPresigner wires the account-scoped BYO S3 presigner used by
+// PresignSnapshot for owned hosts (before serving; DECISIONS I-3048).
+func (s *Server) SetBYOPresigner(p BYOPresigner) { s.byoPresigner = p }
 
 // PresignUploads returns the per-server map binding multipart upload_id values
 // to their owning (host_id, blob_path) tuples (DECISIONS I-2592; used by WS-B).
@@ -951,6 +966,10 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 	if features == nil {
 		features = []string{}
 	}
+	localAddrs := localaddr.SanitizeList(h.GetLocalAddrs())
+	if localAddrs == nil {
+		localAddrs = []string{}
+	}
 	// mem_bytes, vcpus and cores are what the host has at this hostd's
 	// start (I-1746): Register ran once, and an appliance given more
 	// memory since was listed with what it had then (ENG-244). 0 from an
@@ -959,10 +978,11 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 		mem_bytes = case when $8::bigint > 0 then $8::bigint else h.mem_bytes end,
 		vcpus = case when $9::int > 0 then $9::int else h.vcpus end,
 		cores = case when $10::int > 0 then $10::int else h.cores end,
-		provider = `+providerFromOS("$11")+`
+		provider = `+providerFromOS("$11")+`,
+		local_addrs = case when h.owner_account_id is not null then $12::text[] else '{}'::text[] end
 		from (select id, last_heartbeat_at from hosts where id = $1 for update) prev where h.id = prev.id returning prev.last_heartbeat_at`,
 		hostID, int64(h.FreeMemBytes), int64(h.PoolFreeBytes), int64(h.PoolBytes), h.PoolUnavailable, features, cleanArch(h.Arch),
-		int64(h.MemBytes), int32(h.Vcpus), int32(h.Cores), cleanArch(h.Os)).Scan(&lastHeard); err != nil {
+		int64(h.MemBytes), int32(h.Vcpus), int32(h.Cores), cleanArch(h.Os), localAddrs).Scan(&lastHeard); err != nil {
 		s.log.Error("hello update failed", "event", "hello", "host_id", hostID.String(), "err", err.Error())
 	}
 	if onHelloHostFacts != nil {
@@ -1022,11 +1042,16 @@ func cleanArch(s string) string {
 func (s *Server) onHeartbeat(ctx context.Context, hostID uuid.UUID, serial string, hb *hostdv1.Heartbeat) error {
 	var state string
 	var certSerial, prevCertSerial *string
+	localAddrs := localaddr.SanitizeList(hb.GetLocalAddrs())
+	if localAddrs == nil {
+		localAddrs = []string{}
+	}
 	err := s.pool.QueryRow(ctx, `update hosts set free_mem_bytes = $2, pool_free_bytes = $3, load1 = $4, running_guests = $5, draining = $6,
 		pool_bytes = case when $7::bigint > 0 then $7::bigint else pool_bytes end, pool_unavailable = $8, session_locked = $9, memory_short = $10, other_programs_bytes = $11,
+		local_addrs = case when owner_account_id is not null and 'local_edge' = any(features) then $12::text[] else local_addrs end,
 		state = case when state = 'unreachable' then 'ready' when $6 and state = 'ready' then 'draining' when not $6 and state = 'draining' then 'ready' else state end,
 		last_heartbeat_at = now() where id = $1 returning state, cert_serial, prev_cert_serial`,
-		hostID, int64(hb.FreeMemBytes), int64(hb.PoolFreeBytes), hb.Load1, int32(hb.RunningGuests), hb.Draining, int64(hb.PoolBytes), hb.PoolUnavailable, hb.SessionLocked, hb.MemoryShort, int64(hb.OtherProgramsBytes)).Scan(&state, &certSerial, &prevCertSerial)
+		hostID, int64(hb.FreeMemBytes), int64(hb.PoolFreeBytes), hb.Load1, int32(hb.RunningGuests), hb.Draining, int64(hb.PoolBytes), hb.PoolUnavailable, hb.SessionLocked, hb.MemoryShort, int64(hb.OtherProgramsBytes), localAddrs).Scan(&state, &certSerial, &prevCertSerial)
 	if err != nil {
 		s.log.Error("heartbeat update failed", "event", "heartbeat", "host_id", hostID.String(), "err", err.Error())
 		return nil
@@ -1145,6 +1170,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "VoiceWarm"
 	case *hostdv1.Command_VoiceTranscribe:
 		return "VoiceTranscribe"
+	case *hostdv1.Command_SyncLocalEdge:
+		return "SyncLocalEdge"
 	}
 	return "unknown"
 }

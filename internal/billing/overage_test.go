@@ -1,9 +1,14 @@
 package billing_test
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/db/testdb"
@@ -227,7 +232,7 @@ func TestDiskOverPlanEmail(t *testing.T) {
 	if k := eventKinds(t, pool, a); len(k) != 1 || k[0] != "disk_over_plan" {
 		t.Fatalf("events %v", k)
 	}
-	if p := accountEmail(t, pool, a, "disk_over_plan", "112.4 GB", "Solo has 100 GB of disk", "keep running and starting"); p["plan"] != "solo" || p["held_gb"] != 112.4 || p["limit_gb"] != float64(100) {
+	if p := accountEmail(t, pool, a, "disk_over_plan", "112.4 GB", "Solo includes 100 GB of disk", "keep running and starting"); p["plan"] != "solo" || p["held_gb"] != 112.4 || p["limit_gb"] != float64(100) {
 		t.Fatalf("payload %v", p)
 	}
 	if len(stop.calls) != 0 {
@@ -311,5 +316,53 @@ func TestEgressHardStopLeavesOwnHosts(t *testing.T) {
 	}
 	if _, stopped, err = o.Run(ctx); err != nil || len(stopped) != 0 || len(stop.calls) != 2 {
 		t.Fatalf("exempt account stopped: %v %v %d", stopped, err, len(stop.calls))
+	}
+}
+
+type failingOverageSender struct {
+	err error
+}
+
+func (f failingOverageSender) SendOverage(context.Context, uuid.UUID, string, int64, time.Time) error {
+	return f.err
+}
+
+func TestOveragePolarErrorLogsNoBuyerEmail(t *testing.T) {
+	pool := testdb.Open(t)
+	f := newFakePolar()
+	defer f.Close()
+	cfg := testConfig(f)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&logs, nil))
+	const buyerEmail = "overage-buyer@example.com"
+	sender := failingOverageSender{err: &billing.PolarError{
+		Status: 422,
+		Type:   "validation_error",
+		Detail: "customer " + buyerEmail + " rejected",
+	}}
+	o := billing.NewOverage(pool, sender, cfg, nil, nop(), log)
+	ctx := context.Background()
+
+	a := seedAccount(t, pool, "solo", "active", "large", "stopped")
+	usageHour(t, pool, a.ProjectID, a.Period.Start, "large", 3600, 1050<<30, a.Period)
+	o.Now = at(a.Period.End.Add(-time.Hour))
+	if _, _, err := o.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Move into next period so resendUnsent also runs and logs the Polar error.
+	next := a.Period.End.AddDate(0, 1, 0)
+	if _, err := pool.Exec(ctx, "update subscriptions set period_start = $2, period_end = $3 where id = $1", a.SubID, a.Period.End, next); err != nil {
+		t.Fatal(err)
+	}
+	o.Now = at(a.Period.End.Add(time.Hour))
+	if _, _, err := o.Run(ctx); err != nil {
+		t.Fatalf("Run resend: %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "overage charge failed") || !strings.Contains(out, "overage resend failed") {
+		t.Fatalf("expected both charge and resend failures in logs: %s", out)
+	}
+	if strings.Contains(out, buyerEmail) {
+		t.Fatalf("overage logs leaked buyer email from PolarError.Detail: %s", out)
 	}
 }

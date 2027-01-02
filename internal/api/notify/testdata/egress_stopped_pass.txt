@@ -2,9 +2,9 @@ Your Solo pass hit its egress limit
 
 Your machines sent 251.4 GB, reaching your Solo pass's 250 GB cap, so we stopped them.
 
-Choose a plan to restart your machines.
+Choose a plan to start your machines again.
 
 Choose a plan: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

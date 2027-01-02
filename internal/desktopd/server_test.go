@@ -143,16 +143,19 @@ func TestSecurityAuthOriginLoopbackAndUnixSocket(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Loopback Origin -> 200.
+	// Arbitrary loopback preview Origin is rejected by default -> 403 (no CORS reflection).
 	req, _ = http.NewRequest(http.MethodGet, base+"/desktop/v1/health", nil)
 	req.Header.Set("Authorization", "Bearer "+info.Token)
 	req.Header.Set("Origin", "http://localhost:5173")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("loopback origin req: %v", err)
+		t.Fatalf("loopback preview origin req: %v", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("loopback origin status = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unconfigured loopback origin status = %d, want 403", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("unconfigured loopback origin leaked ACAO = %q, want empty", got)
 	}
 	_ = resp.Body.Close()
 

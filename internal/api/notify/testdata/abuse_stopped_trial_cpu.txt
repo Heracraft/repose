@@ -1,0 +1,12 @@
+Your machine was frozen: sustained unattended CPU
+
+frozen: sustained unattended CPU above 90% for 30m on your free cloud trial; thaw in Workspace or upgrade to keep running.
+
+Open in Workspace: https://repose.run/workspace/todo-app
+
+Or open in your terminal
+  repose attach todo-app
+
+--
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

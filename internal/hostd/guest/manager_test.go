@@ -60,9 +60,9 @@ func TestEveryCommandKindIsHandled(t *testing.T) {
 	// 27 before PrefetchBase (I-2108), 28 before FreezeGuest (I-2581),
 	// 29 before SetLayer (I-2688), 30 before SetHostFreeze (I-2722),
 	// 31 before SetAgentPacks (I-2777), 32 before SetHostVoice, VoiceWarm,
-	// and VoiceTranscribe (I-2819).
-	if seen != 35 {
-		t.Fatalf("expected 35 commands in the contract, saw %d", seen)
+	// and VoiceTranscribe (I-2819), 35 before SyncLocalEdge (I-3041).
+	if seen != 36 {
+		t.Fatalf("expected 36 commands in the contract, saw %d", seen)
 	}
 }
 
@@ -1081,7 +1081,7 @@ func TestEveryEventKindIsForwarded(t *testing.T) {
 	for i := range kinds.Len() {
 		e := &hostdv1.Event{}
 		e.ProtoReflect().Set(kinds.Get(i), e.ProtoReflect().NewField(kinds.Get(i)))
-		if h.m.newEvent(e.Ev).Ev == nil && kinds.Get(i).Name() != "operator_login" { // app.go sends that one itself
+		if h.m.newEvent(e.Ev).Ev == nil && kinds.Get(i).Name() != "operator_login" && kinds.Get(i).Name() != "local_session" { // app.go sends those itself
 			t.Errorf("newEvent has no case for %s", kinds.Get(i).Name())
 		}
 	}

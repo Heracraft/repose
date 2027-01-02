@@ -1,10 +1,10 @@
-Your plan has ended
+Your plan ended
 
-Solo ended on 27 October 2026 at 14:00 UTC and your machines are stopped.
+Solo ended on 27 October 2026 at 14:00 UTC, and we stopped your machines.
 
-Their snapshots are kept until 26 November 2026 at 14:00 UTC. To come back, choose a plan; each project restores from its snapshot.
+We keep their snapshots until 26 November 2026 at 14:00 UTC. Choose a plan to come back and restore each project from its snapshot.
 
 Choose a plan: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

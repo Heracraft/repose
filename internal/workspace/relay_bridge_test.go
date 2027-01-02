@@ -1139,8 +1139,8 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 	callMCP(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "agy-live-e2e"}})
 	listResp := callMCP(2, "tools/list", nil)
 	tools := listResp["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 4 {
-		t.Fatalf("expected 4 relay tools from real binary, got %d: %v", len(tools), tools)
+	if len(tools) != 5 {
+		t.Fatalf("expected 5 relay tools from real binary, got %d: %v", len(tools), tools)
 	}
 
 	// 3. Call delegate_task over real MCP stdio with new_worktree=true + request_id (subagent default: subagent=true, notify=true)!

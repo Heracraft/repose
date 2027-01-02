@@ -123,6 +123,7 @@ func (s *Server) restoreByName(w http.ResponseWriter, r *http.Request) error {
 		ProjectID  *uuid.UUID `json:"project_id"`
 		SnapshotID *uuid.UUID `json:"snapshot_id"`
 		Name       *string    `json:"name"`
+		Host       *string    `json:"host"`
 		Start      *bool      `json:"start"`
 	}
 	if err := decode(r, &body); err != nil {
@@ -130,6 +131,10 @@ func (s *Server) restoreByName(w http.ResponseWriter, r *http.Request) error {
 	}
 	if body.Slug == "" && body.ProjectID == nil && body.SnapshotID == nil {
 		return errf("invalid", "name the project (slug or project_id) or the snapshot (snapshot_id) to restore")
+	}
+	targetHostID, err := s.createHostPin(ctx, u, body.Host, store.PlacementOwn)
+	if err != nil {
+		return err
 	}
 	src, snap, err := s.resolveRestore(ctx, u.ID, body.Slug, body.ProjectID, body.SnapshotID)
 	if err != nil {
@@ -145,10 +150,14 @@ func (s *Server) restoreByName(w http.ResponseWriter, r *http.Request) error {
 		class = src.Class
 	}
 	// A copy of a machine whose snapshot is kept on a host the account
-	// owns goes to that host and counts nothing against the plan (I-1704).
-	own, err := s.hostOwnedBy(ctx, snap.HostID, u.ID)
-	if err != nil {
-		return err
+	// owns (or in the account's BYO S3 store, I-3048) goes to an owned host
+	// and counts nothing against the plan (I-1704).
+	own := snap.SnapshotStoreID != nil
+	if !own {
+		own, err = s.hostOwnedBy(ctx, snap.HostID, u.ID)
+		if err != nil {
+			return err
+		}
 	}
 	if err := s.gate(r, u, billing.Request{Class: class, Disk: true, AddHeldBytes: src.HeldBytes(), VolumeBytes: src.VolumeBytes, OwnHost: own}); err != nil {
 		return err
@@ -158,7 +167,7 @@ func (s *Server) restoreByName(w http.ResponseWriter, r *http.Request) error {
 	if err := s.abuseGate(ctx, src); err != nil {
 		return err
 	}
-	target, opID, err := s.restoreAsNew(ctx, u, src, snap, name, start)
+	target, opID, err := s.restoreAsNew(ctx, u, src, snap, name, start, targetHostID)
 	if err != nil {
 		return err
 	}
@@ -306,7 +315,7 @@ func slugOr(a, b string) string {
 // the restore of snap into it. It is the `as_new_project` path of
 // POST /projects/:id/snapshots/:sid/restore and all of POST
 // /projects/restore.
-func (s *Server) restoreAsNew(ctx context.Context, u *store.User, src *store.Project, snap *store.Snapshot, name string, start bool) (*store.Project, uuid.UUID, error) {
+func (s *Server) restoreAsNew(ctx context.Context, u *store.User, src *store.Project, snap *store.Snapshot, name string, start bool, targetHostID uuid.UUID) (*store.Project, uuid.UUID, error) {
 	if !nameRe.MatchString(name) || Slug(name) == "" {
 		return nil, uuid.Nil, errf("invalid", "the new project's name must match [A-Za-z0-9._-]{1,64}")
 	}
@@ -345,7 +354,7 @@ func (s *Server) restoreAsNew(ctx context.Context, u *store.User, src *store.Pro
 			}
 		}
 		var err error
-		opID, err = s.insertRestored(ctx, tx, u, src, snap, newID, name, src.Class, remote, start)
+		opID, err = s.insertRestored(ctx, tx, u, src, snap, newID, name, src.Class, remote, start, targetHostID)
 		return err
 	})
 	if err != nil {
@@ -365,7 +374,7 @@ func (s *Server) restoreAsNew(ctx context.Context, u *store.User, src *store.Pro
 // caller holds the user's row lock and has checked the limits. A name a
 // live project holds is `409 conflict` with `detail.reason =
 // "name_taken"`.
-func (s *Server) insertRestored(ctx context.Context, tx db.Tx, u *store.User, src *store.Project, snap *store.Snapshot, newID uuid.UUID, name, class string, remote *string, start bool) (uuid.UUID, error) {
+func (s *Server) insertRestored(ctx context.Context, tx db.Tx, u *store.User, src *store.Project, snap *store.Snapshot, newID uuid.UUID, name, class string, remote *string, start bool, targetHostID uuid.UUID) (uuid.UUID, error) {
 	rid := store.NewID()
 	// The copy keeps the source's multiplexer, or tmux when herdr would be
 	// refused for the base the copy runs (I-502).
@@ -411,6 +420,9 @@ func (s *Server) insertRestored(ctx context.Context, tx db.Tx, u *store.User, sr
 		hasClosure = true
 	}
 	opParams := map[string]any{"start": start}
+	if targetHostID != uuid.Nil {
+		opParams["to_host_id"] = targetHostID.String()
+	}
 	sid := snap.ID
 	return s.d.Engine.Enqueue(ctx, tx, ops.NewOp{Kind: ops.KindRestore, ProjectID: &newID, SnapshotID: &sid, Params: opParams, Phases: ops.PlanRestore(target, hasClosure, start)}, false)
 }

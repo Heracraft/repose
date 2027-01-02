@@ -232,6 +232,10 @@ func sshPrepare(ctx context.Context, host string, newEnvFn func() (*Env, error))
 		return err
 	}
 	if sshReady(sd, slug, time.Now(), certReuseMargin) {
+		// Re-probe owned-host local route even with >12h left on the cert so
+		// switching between home Wi-Fi, VPN, and cellular flips immediately
+		// without waiting for certificate renewal (DECISIONS I-3042).
+		_, _ = refreshProjectLocalRoute(ctx, sd, slug, false)
 		return nil
 	}
 
@@ -243,6 +247,10 @@ func sshPrepare(ctx context.Context, host string, newEnvFn func() (*Env, error))
 	}
 	defer unlock()
 	if sshReady(sd, slug, time.Now(), certReuseMargin) {
+		// Re-probe owned-host local route even with >12h left on the cert so
+		// switching between home Wi-Fi, VPN, and cellular flips immediately
+		// without waiting for certificate renewal (DECISIONS I-3042).
+		_, _ = refreshProjectLocalRoute(ctx, sd, slug, false)
 		return nil
 	}
 	// The Env is read after the lock: a login refresh another prepare did

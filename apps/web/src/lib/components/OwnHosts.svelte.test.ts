@@ -1,6 +1,6 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { OwnedHost } from '$lib/api/types';
+import type { HostStorage, OwnedHost } from '$lib/api/types';
 import { freezeNote, freezeTo, freezeWarning } from '$lib/hostFreeze';
 
 beforeAll(() => {
@@ -47,12 +47,26 @@ beforeAll(() => {
 	}
 });
 
-const { listHostsMock, createHostMock, setHostFreezeMock, deleteHostMock, projects } = vi.hoisted(() => ({
+const {
+	listHostsMock,
+	createHostMock,
+	setHostFreezeMock,
+	deleteHostMock,
+	getHostStorageMock,
+	putHostStorageMock,
+	testHostStorageMock,
+	deleteHostStorageMock,
+	projects
+} = vi.hoisted(() => ({
 	listHostsMock: vi.fn<() => Promise<OwnedHost[]>>(),
 	createHostMock: vi.fn<(body: unknown) => Promise<OwnedHost>>(),
 	setHostFreezeMock:
 		vi.fn<(id: string, freeze: 'on' | 'off') => Promise<{ freeze: OwnedHost['freeze'] }>>(),
 	deleteHostMock: vi.fn<(id: string, opts?: { force?: boolean }) => Promise<void>>(),
+	getHostStorageMock: vi.fn<() => Promise<HostStorage>>(async () => ({ configured: false })),
+	putHostStorageMock: vi.fn<(body: unknown) => Promise<HostStorage>>(),
+	testHostStorageMock: vi.fn<() => Promise<{ ok: boolean }>>(),
+	deleteHostStorageMock: vi.fn<() => Promise<HostStorage>>(),
 	projects: {
 		list: [] as { id: string; name: string; host_id: string; state: string }[],
 		refresh: vi.fn<(maxAge?: number) => Promise<void>>(async () => {})
@@ -70,8 +84,13 @@ vi.mock('$lib/api/client', () => ({
 	restartHost: vi.fn(),
 	getHostOp: vi.fn(),
 	setHostFreeze: setHostFreezeMock,
+	setHostVoice: vi.fn(),
 	setHostUpdateHold: vi.fn(),
-	clearHostUpdateHold: vi.fn()
+	clearHostUpdateHold: vi.fn(),
+	getHostStorage: getHostStorageMock,
+	putHostStorage: putHostStorageMock,
+	testHostStorage: testHostStorageMock,
+	deleteHostStorage: deleteHostStorageMock
 }));
 
 vi.mock('$lib/projects.svelte', () => ({
@@ -441,5 +460,116 @@ describe('OwnHosts row actions and removal (I-2773)', () => {
 		await settle();
 
 		expect(createHostMock).toHaveBeenCalledWith({ name: 'home-server' });
+	});
+});
+
+describe('OwnHosts off-host snapshot storage UI (I-3048)', () => {
+	let app: ReturnType<typeof mount> | undefined;
+
+	afterEach(() => {
+		if (app) unmount(app);
+		app = undefined;
+		document.body.innerHTML = '';
+		vi.clearAllMocks();
+		getHostStorageMock.mockResolvedValue({ configured: false });
+	});
+
+	function setInput(id: string, value: string) {
+		const el = document.getElementById(id) as HTMLInputElement;
+		el.value = value;
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+	}
+
+	it('shows unconfigured state and lets the user configure a bucket', async () => {
+		listHostsMock.mockResolvedValue([makeHost()]);
+		getHostStorageMock.mockResolvedValue({ configured: false });
+		putHostStorageMock.mockResolvedValue({
+			configured: true,
+			bucket: 'repose-snaps',
+			region: 'auto',
+			endpoint: 'https://acct.r2.cloudflarestorage.com',
+			prefix: 'prod/',
+			disable_sse: true,
+			access_key_hint: '...ABCD',
+			updated_at: '2027-01-01T12:00:00Z'
+		});
+
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		expect(document.querySelector('[data-testid="host-storage-summary"]')?.textContent).toContain(
+			"Snapshots stay on each host's disk."
+		);
+
+		document.getElementById('host-storage-open')!.click();
+		flushSync();
+
+		setInput('hs-bucket', 'repose-snaps');
+		setInput('hs-region', 'auto');
+		setInput('hs-endpoint', 'https://acct.r2.cloudflarestorage.com');
+		setInput('hs-prefix', 'prod/');
+		setInput('hs-access-key', 'AKIA12345678ABCD');
+		setInput('hs-secret-key', 'secret-value');
+		const sse = document.getElementById('hs-disable-sse') as HTMLInputElement;
+		sse.click();
+		flushSync();
+
+		const form = document.querySelector(
+			'[data-testid="host-storage-dialog"] form'
+		) as HTMLFormElement;
+		form.dispatchEvent(new Event('submit', { cancelable: true }));
+		await settle();
+
+		expect(putHostStorageMock).toHaveBeenCalledWith({
+			bucket: 'repose-snaps',
+			region: 'auto',
+			endpoint: 'https://acct.r2.cloudflarestorage.com',
+			prefix: 'prod/',
+			access_key_id: 'AKIA12345678ABCD',
+			secret_access_key: 'secret-value',
+			disable_sse: true
+		});
+		const summary = document.querySelector('[data-testid="host-storage-summary"]')?.textContent;
+		expect(summary).toContain('repose-snaps');
+		expect(summary).toContain('auto');
+		expect(summary).toContain('...ABCD');
+	});
+
+	it('tests and removes configured snapshot storage', async () => {
+		listHostsMock.mockResolvedValue([makeHost({ has_remote_storage: true })]);
+		getHostStorageMock.mockResolvedValue({
+			configured: true,
+			bucket: 'my-bucket',
+			region: 'us-east-1',
+			access_key_hint: '...WXYZ',
+			updated_at: '2027-01-01T12:00:00Z'
+		});
+		testHostStorageMock.mockResolvedValue({ ok: true });
+		deleteHostStorageMock.mockResolvedValue({ configured: false });
+
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		document.getElementById('host-storage-test')!.click();
+		await settle();
+		expect(testHostStorageMock).toHaveBeenCalledTimes(1);
+		expect(
+			document.querySelector('[data-testid="host-storage-test-result"]')?.textContent
+		).toContain('Bucket check passed.');
+
+		document.getElementById('host-storage-remove')!.click();
+		flushSync();
+		const confirmDialog = document.querySelector('[data-testid="confirm-remove-host-storage"]')!;
+		const removeBtn = Array.from(confirmDialog.querySelectorAll<HTMLButtonElement>('button')).find(
+			(b) => b.textContent?.trim() === 'Remove'
+		)!;
+		removeBtn.click();
+		await settle();
+
+		expect(deleteHostStorageMock).toHaveBeenCalledTimes(1);
+		expect(document.querySelector('[data-testid="host-storage-summary"]')?.textContent).toContain(
+			"Snapshots stay on each host's disk."
+		);
 	});
 });

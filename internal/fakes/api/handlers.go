@@ -1914,12 +1914,28 @@ func (f *Fake) issueCert(w http.ResponseWriter, r *http.Request) *apiError {
 	if f.opts.GatewayPort != 0 {
 		gwPort = f.opts.GatewayPort
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"certificate": line,
 		"serial":      c.serial,
 		"expires_at":  c.expiresAt,
 		"gateway":     map[string]any{"host": gwHost, "port": gwPort, "host_ca_pub": f.hostCAPub()},
-	})
+	}
+	localHosts := map[string][]string{}
+	for _, pid := range body.ProjectIDs {
+		p := f.projects[pid]
+		if p == nil || p.HostID == "" {
+			continue
+		}
+		for _, h := range f.ownedHosts {
+			if h.ID == p.HostID && len(h.localAddrs) > 0 {
+				localHosts[h.ID] = append([]string(nil), h.localAddrs...)
+			}
+		}
+	}
+	if len(localHosts) > 0 {
+		resp["local_hosts"] = localHosts
+	}
+	writeJSON(w, http.StatusOK, resp)
 	return nil
 }
 

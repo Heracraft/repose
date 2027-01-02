@@ -59,7 +59,7 @@ $ repose start todo-app
 
 ## Snapshots
 
-The disk is snapshotted every night and at every stop. Take one before something risky:
+On repose's servers, repose snapshots active machines every 4 hours, 10 minutes into rest after work (at least 1 hour apart), and on stop.
 
 ::: tabs
 === Dashboard
@@ -70,9 +70,9 @@ $ repose snapshots create
 ```
 :::
 
-- repose keeps up to 2 snapshots per project from the last 7 days. A project's newest snapshot stays past 7 days.
-- A snapshot holds the machine's disk: your home directory, the checkout and Docker's data. Secrets and your Claude Code login are not in it.
-- On [your own host](/docs/own-hardware#snapshots-stay-on-its-disk), snapshots stay on its disk, and removing the host deletes them.
+- Fleet projects keep up to 6 snapshots from the last 24 hours, 1 per UTC day for 7 days, and the newest past 7 days.
+- A snapshot holds your home directory, checkout and Docker data, excluding secrets and your Claude Code login.
+- On [your own host](/docs/own-hardware#snapshots-stay-on-its-disk), snapshots run each night and on stop, keeping 2 for 7 days on disk. Set an S3 or R2 bucket (`repose host storage set`) for off-site checkpoints, 7-day retention, and dead-host recovery.
 
 ### Restore a snapshot
 
@@ -142,7 +142,7 @@ $ repose rm todo-app
 
 - A final snapshot is kept for 30 days.
 - The project's [webhook routes](/docs/webhooks) go with it, and a restore doesn't bring them back.
-- A restore doesn't bring back the project's own [secrets](/docs/secrets) or its [triggers](/docs/triggers) either. `repose restore` names each one when it ends. Your [secrets for every project](/docs/secrets#secrets-for-every-project) reach the restored machine as they reach any other.
+- A restore drops the project's own [secrets](/docs/secrets) and [triggers](/docs/triggers); `repose restore` names each. Account [secrets](/docs/secrets#secrets-for-every-project) reach every restored machine.
 
 Bring it back within 30 days, running, with its size and git remote:
 

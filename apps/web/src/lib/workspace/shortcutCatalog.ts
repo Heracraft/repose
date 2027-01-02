@@ -50,6 +50,13 @@ export type ShortcutId =
 	| 'thread-forward'
 	| 'settle-thread'
 	| 'pin-thread'
+	| 'rename-thread'
+	| 'tab-prev'
+	| 'tab-next'
+	| 'tab-close'
+	| 'tab-reopen'
+	| 'desk-prev'
+	| 'desk-next'
 	| 'find'
 	| 'match-next'
 	| 'match-prev'
@@ -431,6 +438,64 @@ export const SHORTCUTS: readonly ShortcutEntry[] = [
 		title: 'Pin or unpin thread',
 		combos: ['⌘⇧P'],
 		keywords: ['pin', 'star', 'favorite']
+	},
+	{
+		id: 'rename-thread',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Rename thread',
+		combos: ['F2'],
+		keywords: ['title', 'name', 'edit']
+	},
+	{
+		id: 'tab-prev',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Previous open tab',
+		combos: ['⌥['],
+		keywords: ['left', 'switch', 'header']
+	},
+	{
+		id: 'tab-next',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Next open tab',
+		combos: ['⌥]'],
+		keywords: ['right', 'switch', 'header']
+	},
+	{
+		id: 'tab-close',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Close open tab',
+		combos: ['⌥W'],
+		keywords: ['dismiss', 'header']
+	},
+	{
+		id: 'tab-reopen',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Reopen closed tab',
+		combos: ['⌥⇧T'],
+		keywords: ['undo', 'restore', 'header']
+	},
+	{
+		id: 'desk-prev',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Previous item from agent',
+		combos: ['⌥⇧['],
+		when: 'when the agent staged items',
+		keywords: ['review', 'files', 'desk']
+	},
+	{
+		id: 'desk-next',
+		section: 'Threads and search',
+		scope: 'global',
+		title: 'Next item from agent',
+		combos: ['⌥⇧]'],
+		when: 'when the agent staged items',
+		keywords: ['review', 'files', 'desk']
 	},
 	{
 		id: 'find',

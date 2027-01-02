@@ -42,6 +42,7 @@ import (
 	"github.com/heracraft/repose/internal/api/say"
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/slack"
+	"github.com/heracraft/repose/internal/api/snapshots"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/tokens"
 	"github.com/heracraft/repose/internal/api/triggers"
@@ -186,6 +187,9 @@ type Deps struct {
 	// a VAPID key, GET /me says push is off and subscribing answers
 	// `unavailable`.
 	WebPush *notify.WebPush
+	// BYOStores manages account-scoped BYO S3 snapshot storage for owned hosts
+	// (DECISIONS I-3048); nil falls back to constructing one from Pool+Secrets.
+	BYOStores *snapshots.BYOManager
 }
 
 // ViewDialer is internal/api/edge's Dial, the one leg where the api dials
@@ -505,9 +509,9 @@ func statusOf(code string) int {
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests
-	// Polar failed a checkout (DECISIONS I-1928): a gateway's failure,
-	// not the api's.
-	case "payments_down":
+	// Polar failed a checkout (DECISIONS I-1928) or a user's BYO S3 bucket
+	// probe failed (DECISIONS I-3048): an upstream failure, not the api's.
+	case "payments_down", "storage_probe_failed":
 		return http.StatusBadGateway
 	}
 	return http.StatusInternalServerError

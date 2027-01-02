@@ -131,6 +131,17 @@ class TerminalPanel {
 		else this.show();
 	}
 
+	/** A tab's desk comes back with its terminal open or closed. The keyboard stays where it is. */
+	restore(open: boolean): void {
+		if (this.#open === open) return;
+		this.#open = open;
+		if (!open) {
+			this.maximized = false;
+			this.menuOpen = false;
+		}
+		write(OPEN_KEY, String(open));
+	}
+
 	async #run<T>(what: string, start: () => Promise<T>): Promise<T | undefined> {
 		if (this.starting) return undefined;
 		this.starting = what;

@@ -50,25 +50,58 @@ func ValidateLoopbackAddr(addr string) error {
 	return nil
 }
 
-// isLoopbackOrigin checks whether an HTTP Origin header refers to a loopback host
-// or the trusted Repose Desktop Electron custom protocol origin.
-func isLoopbackOrigin(origin string) bool {
-	if origin == "" || origin == "repose-app://desktop" {
-		return true
+// TrustedDesktopOrigin is the Electron custom protocol origin of the Repose Desktop renderer.
+const TrustedDesktopOrigin = "repose-app://desktop"
+
+// normalizeAllowedOrigin validates and normalizes a configured CORS origin.
+// Only TrustedDesktopOrigin or explicit loopback http(s) origins are accepted.
+func normalizeAllowedOrigin(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
 	}
-	u, err := url.Parse(origin)
+	if trimmed == TrustedDesktopOrigin {
+		return TrustedDesktopOrigin, true
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
-		return false
+		return "", false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
 	}
 	h := u.Hostname()
-	if strings.EqualFold(h, "localhost") {
+	if !strings.EqualFold(h, "localhost") {
+		ip := net.ParseIP(h)
+		if ip == nil || !ip.IsLoopback() {
+			return "", false
+		}
+	}
+	return scheme + "://" + u.Host, true
+}
+
+func buildAllowedOrigins(extra []string) map[string]struct{} {
+	allowed := map[string]struct{}{
+		TrustedDesktopOrigin: {},
+	}
+	for _, raw := range extra {
+		if norm, ok := normalizeAllowedOrigin(raw); ok {
+			allowed[norm] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// isAllowedOrigin reports whether an HTTP Origin header is permitted to call
+// desktopd. Empty Origin (non-browser / native IPC) is allowed; browser origins
+// must match TrustedDesktopOrigin or an explicitly configured dev origin.
+func isAllowedOrigin(origin string, allowed map[string]struct{}) bool {
+	if origin == "" {
 		return true
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	_, ok := allowed[origin]
+	return ok
 }
 
 // isWebSocketUpgrade reports whether r is a WebSocket upgrade request.
@@ -76,16 +109,17 @@ func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 }
 
-// authMiddleware enforces non-loopback Origin rejection (403) and constant-time
+// authMiddleware enforces strict Origin allowlist rejection (403) and constant-time
 // bearer token verification (401) on all /desktop/v1/* routes.
-func authMiddleware(token string, next http.Handler) http.Handler {
+func authMiddleware(token string, allowedOrigins []string, next http.Handler) http.Handler {
 	tokenBytes := []byte(token)
 	bearerUpper := []byte("Bearer " + token)
 	bearerLower := []byte("bearer " + token)
+	allowed := buildAllowedOrigins(allowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if !isLoopbackOrigin(origin) {
-				writeError(w, http.StatusForbidden, "forbidden", "Non-loopback Origin is not allowed.", nil)
+			if !isAllowedOrigin(origin, allowed) {
+				writeError(w, http.StatusForbidden, "forbidden", "Origin is not allowed.", nil)
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)

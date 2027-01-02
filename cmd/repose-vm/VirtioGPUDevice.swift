@@ -139,15 +139,24 @@ private struct VirtioGPUSaveState: Codable {
 
 // MARK: - macOS 27+ VZCustomVirtioDevice VirtIO-GPU Controller
 
+// Spec-compliant KosmicKrisp Vulkan-to-Metal platform flags enabled by default
+// when MESA_KK_EXPERIMENTAL is unset (DECISIONS I-3044). Non-strict flags
+// (unchecked_*, relaxed_math, fast_minmax, triangle_merge) stay opt-in so
+// robustBufferAccess and IEEE-754 compute stay strict for every workload.
+// Unrecognized flags are ignored by older stock KosmicKrisp builds.
+private let defaultKosmicKrispExperimentalFlags =
+  "custom_border,device_barriers,lazy_indirect,split_compute,queue_barriers,two_queues,small_ssbo_alignment,merge_loads,merge_uniforms,small_tiles,submit_priority,texture_builtins"
+
 @available(macOS 27.0, *)
 final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate {
   let shmSizeBytes: UInt64
   let gpuLibDir: String
-  let deviceQueue = DispatchQueue(label: "run.repose.virtio-gpu", qos: .userInteractive)
+  let deviceQueue = DispatchQueue(label: "run.repose.virtio-gpu", qos: .userInteractive, autoreleaseFrequency: .workItem)
 
   private weak var device: VZCustomVirtioDevice?
   private var shmRegion: VZVirtioSharedMemoryRegion?
   private var gfx: GfxstreamLibrary?
+  private var gfxseqHandle: UnsafeMutableRawPointer? = nil
   private var gfxFeaturesBuf: UnsafeMutablePointer<CChar>? = nil
   private var rendererInited = false
 
@@ -243,6 +252,24 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
     setenv("ANDROID_EMU_VK_ICD", "kosmickrisp", 1)
     if FileManager.default.fileExists(atPath: kkPath) {
       setenv("ANDROID_EMU_VK_LOADER_PATH", kkPath, 1)
+    }
+    // Apply strictly spec-compliant KosmicKrisp defaults only when unset so
+    // an explicit operator/user MESA_KK_EXPERIMENTAL always wins (I-3044).
+    setenv("MESA_KK_EXPERIMENTAL", defaultKosmicKrispExperimentalFlags, 0)
+
+    // Load optional host gfxstream sequence-lock companion dylib once per
+    // process when present beside libgfxstream_backend.dylib (I-3044). Keep
+    // the handle open for the process lifetime because its hook pointers stay
+    // installed in libgfxstream_backend.dylib's table.
+    let gfxseqDisable = ProcessInfo.processInfo.environment["REPOSE_GFXSEQ"] == "0"
+    let gfxseqPath = libDir + "/librepose-gfxseq.dylib"
+    if gfxseqHandle == nil && !gfxseqDisable && FileManager.default.fileExists(atPath: gfxseqPath) {
+      if let h = dlopen(gfxseqPath, RTLD_NOW | RTLD_LOCAL) {
+        gfxseqHandle = h
+        say("event=gpu_gfxseq_loaded")
+      } else {
+        say("event=gpu_gfxseq_load_failed")
+      }
     }
 
     let cookie = UInt64(UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque()))
@@ -414,7 +441,9 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
         el.returnToQueue()
         continue
       }
-      handleControlCommand(el)
+      autoreleasepool {
+        handleControlCommand(el)
+      }
     }
   }
 

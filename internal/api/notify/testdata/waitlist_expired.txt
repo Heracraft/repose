@@ -1,10 +1,10 @@
 Your seat hold ran out
 
-The seat we held for you for 72 hours is free again, and you're off the waitlist.
+We held a seat for 72 hours and returned it to the queue. You are off the waitlist.
 
-Want one later? Choose a plan on your plan page, or join the waitlist again if repose is still full.
+If you want a cloud seat later, choose a plan on billing or join the waitlist again when servers are full.
 
-Your plan page: https://repose.run/billing
+Open billing: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

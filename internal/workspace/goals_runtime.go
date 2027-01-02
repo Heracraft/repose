@@ -315,7 +315,7 @@ func (r *ThreadRunner) computeGoalRuntimeLocked(rec *goalRecord) *GoalRuntime {
 		td := r.managed[k]
 		isLead := id == g.LeadThreadID
 		working := r.active[k] != nil || sum.Status == "working" || sum.WaitingBackground
-		waiting := sum.Status == "needs_you" || (td != nil && hasPendingApprovalLocked(td))
+		waiting := sum.Status == "needs_you" || (td != nil && hasHumanPendingApprovalLocked(td))
 		failed := sum.Status == "error" && sum.Hold == nil && !working
 		cooldown := sum.Hold != nil && !working
 		queuedCount := 0

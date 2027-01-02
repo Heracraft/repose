@@ -11,8 +11,9 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -44,6 +45,9 @@ type S3Config struct {
 	Bucket     string
 	Region     string
 	Endpoint   string // optional: R2, MinIO, localstack, or test server
+	Prefix     string // optional key prefix inside bucket (trimmed, joined with '/')
+	DisableSSE bool   // omit ServerSideEncryption header on CreateMultipartUpload
+	ForceSSE   bool   // send AES256 even when Endpoint is set (unless DisableSSE is true)
 	PartSize   int64
 	PresignTTL time.Duration
 }
@@ -55,6 +59,8 @@ type S3BlobStore struct {
 	client     S3API
 	presigner  S3PresignAPI
 	bucket     string
+	prefix     string
+	disableSSE bool
 	partSize   int64
 	presignTTL time.Duration
 	now        func() time.Time
@@ -88,6 +94,42 @@ func NewS3BlobStore(ctx context.Context, cfg S3Config) (*S3BlobStore, error) {
 	return NewS3BlobStoreWithClients(client, presigner, cfg)
 }
 
+// NewS3BlobStoreWithStaticCreds builds an S3BlobStore backed by explicit static
+// credentials and an optional custom HTTP client (for SSRF-safe BYO S3 stores,
+// DECISIONS I-3046). It never consults the host environment's AWS config or IMDS.
+func NewS3BlobStoreWithStaticCreds(_ context.Context, cfg S3Config, accessKey, secretKey string, httpClient *http.Client) (*S3BlobStore, error) {
+	bucket := strings.TrimSpace(cfg.Bucket)
+	if bucket == "" {
+		return nil, errors.New("snapshots: bucket is required")
+	}
+	accessKey = strings.TrimSpace(accessKey)
+	secretKey = strings.TrimSpace(secretKey)
+	if accessKey == "" || secretKey == "" {
+		return nil, errors.New("snapshots: access key and secret key are required")
+	}
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = "us-east-1"
+	}
+	awsCfg := aws.Config{
+		Region:      region,
+		Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+	}
+	if httpClient != nil {
+		awsCfg.HTTPClient = httpClient
+	}
+	var s3Opts []func(*s3.Options)
+	if ep := strings.TrimSpace(cfg.Endpoint); ep != "" {
+		s3Opts = append(s3Opts, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(ep)
+			o.UsePathStyle = true
+		})
+	}
+	client := s3.NewFromConfig(awsCfg, s3Opts...)
+	presigner := s3.NewPresignClient(client)
+	return NewS3BlobStoreWithClients(client, presigner, cfg)
+}
+
 // NewS3BlobStoreWithClients builds an S3BlobStore with injected S3 and presign
 // clients (for tests and custom endpoints).
 func NewS3BlobStoreWithClients(client S3API, presigner S3PresignAPI, cfg S3Config) (*S3BlobStore, error) {
@@ -106,14 +148,29 @@ func NewS3BlobStoreWithClients(client S3API, presigner S3PresignAPI, cfg S3Confi
 	if ttl <= 0 {
 		ttl = DefaultPresignTTL
 	}
+	disableSSE := cfg.DisableSSE || (strings.TrimSpace(cfg.Endpoint) != "" && !cfg.ForceSSE)
+	prefix := strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
 	return &S3BlobStore{
 		client:     client,
 		presigner:  presigner,
 		bucket:     bucket,
+		prefix:     prefix,
+		disableSSE: disableSSE,
 		partSize:   partSize,
 		presignTTL: ttl,
 		now:        time.Now,
 	}, nil
+}
+
+func (s *S3BlobStore) key(path string) string {
+	clean := strings.TrimLeft(path, "/")
+	if s.prefix == "" {
+		return clean
+	}
+	if clean == "" {
+		return s.prefix
+	}
+	return s.prefix + "/" + clean
 }
 
 // SetClock overrides the clock used for expires_unix calculations (tests only).
@@ -127,7 +184,7 @@ func (s *S3BlobStore) SetClock(fn func() time.Time) {
 func (s *S3BlobStore) Delete(ctx context.Context, path string) error {
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(path),
+		Key:    aws.String(s.key(path)),
 	})
 	if err != nil && isS3NotFound(err) {
 		return nil
@@ -140,15 +197,20 @@ func (s *S3BlobStore) Presign(ctx context.Context, req *hostdv1.PresignSnapshotR
 	return presignDispatch(ctx, s, req)
 }
 
-// UploadInit starts an S3 multipart upload with AES256 server-side encryption
-// and returns presigned UploadPart URLs for parts 1..DefaultInitPartCount.
+// UploadInit starts an S3 multipart upload (with AES256 server-side encryption
+// unless disabled) and returns presigned UploadPart URLs for parts
+// 1..DefaultInitPartCount.
 func (s *S3BlobStore) UploadInit(ctx context.Context, path string, meta map[string]string) (*hostdv1.PresignSnapshotResponse, error) {
-	out, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket:               aws.String(s.bucket),
-		Key:                  aws.String(path),
-		ServerSideEncryption: s3types.ServerSideEncryptionAes256,
-		Metadata:             sanitizeS3Metadata(meta),
-	})
+	objKey := s.key(path)
+	in := &s3.CreateMultipartUploadInput{
+		Bucket:   aws.String(s.bucket),
+		Key:      aws.String(objKey),
+		Metadata: sanitizeS3Metadata(meta),
+	}
+	if !s.disableSSE {
+		in.ServerSideEncryption = s3types.ServerSideEncryptionAes256
+	}
+	out, err := s.client.CreateMultipartUpload(ctx, in)
 	if err != nil {
 		return nil, fmt.Errorf("s3 create multipart upload: %w", err)
 	}
@@ -161,7 +223,7 @@ func (s *S3BlobStore) UploadInit(ctx context.Context, path string, meta map[stri
 		// Best-effort abort so a presign failure does not leave an orphan upload.
 		_, _ = s.client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
 			Bucket:   aws.String(s.bucket),
-			Key:      aws.String(path),
+			Key:      aws.String(objKey),
 			UploadId: aws.String(uploadID),
 		})
 		return nil, err
@@ -210,13 +272,14 @@ func (s *S3BlobStore) UploadParts(ctx context.Context, path, uploadID string, st
 }
 
 func (s *S3BlobStore) presignPartRange(ctx context.Context, path, uploadID string, startPart, count int32) ([]*hostdv1.PresignPartURL, int64, error) {
+	objKey := s.key(path)
 	expires := s.now().Add(s.presignTTL).Unix()
 	urls := make([]*hostdv1.PresignPartURL, 0, count)
 	for i := int32(0); i < count; i++ {
 		pn := startPart + i
 		pr, err := s.presigner.PresignUploadPart(ctx, &s3.UploadPartInput{
 			Bucket:     aws.String(s.bucket),
-			Key:        aws.String(path),
+			Key:        aws.String(objKey),
 			UploadId:   aws.String(uploadID),
 			PartNumber: aws.Int32(pn),
 		}, s3.WithPresignExpires(s.presignTTL))
@@ -261,7 +324,7 @@ func (s *S3BlobStore) UploadComplete(ctx context.Context, path, uploadID string,
 	}
 	out, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(s.bucket),
-		Key:      aws.String(path),
+		Key:      aws.String(s.key(path)),
 		UploadId: aws.String(uploadID),
 		MultipartUpload: &s3types.CompletedMultipartUpload{
 			Parts: sorted,
@@ -285,7 +348,7 @@ func (s *S3BlobStore) UploadAbort(ctx context.Context, path, uploadID string) (*
 	}
 	_, err := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(s.bucket),
-		Key:      aws.String(path),
+		Key:      aws.String(s.key(path)),
 		UploadId: aws.String(uploadID),
 	})
 	if err != nil && !isS3NoSuchUpload(err) && !isS3NotFound(err) {
@@ -301,7 +364,7 @@ func (s *S3BlobStore) UploadAbort(ctx context.Context, path, uploadID string) (*
 func (s *S3BlobStore) Stat(ctx context.Context, path string) (BlobStat, error) {
 	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(path),
+		Key:    aws.String(s.key(path)),
 	})
 	if err != nil {
 		if isS3NotFound(err) {
@@ -329,7 +392,7 @@ func (s *S3BlobStore) PresignDownload(ctx context.Context, path, backend string)
 	expires := s.now().Add(s.presignTTL).Unix()
 	pr, err := s.presigner.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(path),
+		Key:    aws.String(s.key(path)),
 	}, s3.WithPresignExpires(s.presignTTL))
 	if err != nil {
 		return "", 0, "", fmt.Errorf("s3 presign get object: %w", err)

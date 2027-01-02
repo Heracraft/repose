@@ -32,21 +32,21 @@
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import {
 		SEPARATOR,
-		contextMenuTarget,
 		normalizeContextMenu,
 		type ContextMenuInput
 	} from '$lib/workspace/contextMenu.svelte';
+	import { deskSession } from '$lib/workspace/deskSession.svelte';
 	import { copyToClipboard } from '$lib/workspace/contextMenuRows';
 	import { goalMenuRows } from '$lib/workspace/goalMenuRows';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import BottomSheet from './BottomSheet.svelte';
+	import DeskTabStrip from './DeskTabStrip.svelte';
 	import BranchCue from './BranchCue.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
-	import ProjectSwitcher from './ProjectSwitcher.svelte';
 
 	let { compact = false }: { compact?: boolean } = $props();
 
-	let switcherOpen = $state(false);
 	let menuOpen = $state(false);
 	// The inbox title names what it lists. The nonce makes the group name reactive.
 	// The phone inbox's Select mode, present while the inbox is mounted.
@@ -68,8 +68,6 @@
 	let renameDraft = $state('');
 	let pendingDeleteThread = $state<{ machine: string; id: string; title: string } | null>(null);
 	let busyDeleteThread = $state(false);
-	let switcherEl = $state<HTMLDivElement | null>(null);
-	let switcherBtnEl = $state<HTMLButtonElement | null>(null);
 	let menuEl = $state<HTMLDivElement | null>(null);
 	let menuBtnEl = $state<HTMLButtonElement | null>(null);
 	let portSheetOpen = $state(false);
@@ -144,9 +142,9 @@
 	);
 
 	let headerTitle = $derived.by(() => {
+		if (settingsOpen) return 'Workspace settings';
 		if (isPreUpdate) return '';
 		if (!workspaceStore.initialized && !hasThreadTarget) return '';
-		if (settingsOpen) return 'Workspace settings';
 		if (goalsOpen) return 'Goals';
 		// With no machine there is no thread to start: the start screen says what to do.
 		if (isDraft) return noMachines ? '' : 'New thread';
@@ -184,26 +182,28 @@
 		menuOpen = false;
 	}
 
+	// The rename key makes the shown tab's title a field. A double-click keeps the tab.
+	let renameSeen = deskSession.renameNonce;
+	$effect(() => {
+		const nonce = deskSession.renameNonce;
+		if (nonce === renameSeen) return;
+		renameSeen = nonce;
+		untrack(() => {
+			if (!compact && thread && !leadGoal && !isDraft && !pageOpen) startRename();
+		});
+	});
+
 	function handleWindowClick(e: MouseEvent): void {
 		if (!(e.target instanceof Node)) return;
 		const path = e.composedPath();
 		if (menuOpen && menuEl && !menuEl.contains(e.target) && !path.includes(menuEl)) {
 			closeMenu();
 		}
-		if (
-			switcherOpen &&
-			!compact &&
-			switcherEl &&
-			!switcherEl.contains(e.target) &&
-			!path.includes(switcherEl)
-		) {
-			switcherOpen = false;
-		}
 	}
 
 	$effect(() => {
 		if (typeof window === 'undefined') return;
-		if (!renaming && !menuOpen && !switcherOpen && !workspaceStore.projectSwitcherOpen) return;
+		if (!renaming && !menuOpen && !workspaceStore.projectSwitcherOpen) return;
 		const onCaptureEscape = (e: KeyboardEvent) => {
 			if (e.key !== 'Escape') return;
 			if (renaming) {
@@ -217,13 +217,6 @@
 				e.stopImmediatePropagation();
 				closeMenu();
 				menuBtnEl?.focus({ preventScroll: true });
-				return;
-			}
-			if (switcherOpen) {
-				e.preventDefault();
-				e.stopImmediatePropagation();
-				switcherOpen = false;
-				switcherBtnEl?.focus({ preventScroll: true });
 				return;
 			}
 			if (workspaceStore.projectSwitcherOpen) {
@@ -729,16 +722,22 @@
 		return red < 0 ? [...rows, ...extra] : [...rows.slice(0, red), ...extra, ...rows.slice(red)];
 	}
 
-	/** A right-click on the title and its crumbs: the rows of the "..." menu. */
+	/** The shown thread's rows in its tab's right-click menu: those of the "..." menu. */
 	function titleContextMenu(): ContextMenuInput[] | null {
 		closeMenu();
-		switcherOpen = false;
 		const t = thread;
 		if (!t || isDraft || pageOpen || renaming) return null;
 		if (leadGoal) return goalHeaderRows(false);
 		const regenerating = workspaceStore.isRegeneratingTitle(t.machine, t.id);
 		return [
-			{ type: 'item', id: 'rename', label: 'Rename', icon: 'rename', run: startRename },
+			{
+				type: 'item',
+				id: 'rename',
+				label: 'Rename',
+				icon: 'rename',
+				shortcut: shortcutPrefs.primaryCombo('rename-thread'),
+				run: startRename
+			},
 			(t.turn_count ?? 0) > 0 && {
 				type: 'item',
 				id: 'retitle',
@@ -1222,7 +1221,7 @@
 		</div>
 	</BottomSheet>
 {:else}
-	<header class="top-header" class:is-bare={noMachines}>
+	<header class="top-header" class:is-bare={noMachines && !settingsOpen}>
 		<div class="top-left">
 			{#if !workspaceStore.railOpen}
 				<button
@@ -1239,92 +1238,63 @@
 				</button>
 			{/if}
 
-			{#if machine}
-				<div class="switcher-anchor" bind:this={switcherEl}>
-					<button
-						bind:this={switcherBtnEl}
-						type="button"
-						class="machine-pill ws-interactive"
-						class:is-frozen={isFrozen}
-						aria-haspopup="menu"
-						aria-expanded={switcherOpen}
-						title="Switch machine"
-						onclick={() => {
-							menuOpen = false;
-							switcherOpen = !switcherOpen;
-						}}
-					>
-						<MachineStatusGlyph {machine} snowflakeSize={12} />
-						<span class="machine-slug ws-mono">{machine.slug}</span>
-						<span class="pill-chev"><Icons name="chevron-down" size={12} /></span>
-					</button>
-					<ProjectSwitcher
-						open={switcherOpen}
-						mode="popover"
-						preserveDraft={workspaceStore.draftNewThread}
-						onClose={() => {
-							switcherOpen = false;
-						}}
-					/>
-				</div>
-			{/if}
+			{#if (!isPreUpdate && !noMachines) || settingsOpen}
+				<!-- The tabs: the shown one is this thread's title. Settings, Goals and a new thread put theirs after them. -->
+				{#snippet shownInner()}
+					{#if parentThread}
+						<!-- A tab has no room for two titles: the parent is one step up, named on hover. -->
+						<button
+							type="button"
+							class="crumb-btn crumb-btn--up ws-interactive"
+							data-testid="parent-crumb"
+							title={parentThread.title}
+							aria-label={`Parent thread: ${parentThread.title}`}
+							onclick={openParentThread}
+						>
+							<Icons name="arrow-up" size={12} />
+						</button>
+					{/if}
 
-			{#if !isPreUpdate && (renaming || headerTitle)}
-				<span class="slash" aria-hidden="true">/</span>
+					{#if leadGoal && !pageOpen}
+						<!-- A goal's page sits under the list of all goals. -->
+						<button type="button" class="crumb-btn ws-interactive" data-testid="goals-crumb" onclick={openAllGoals}>
+							Goals
+						</button>
+						<span class="slash" aria-hidden="true">/</span>
+					{/if}
 
-				<!-- The crumbs and the title answer a right-click together. No box of its own. -->
-				<div
-					class="title-block"
-					use:contextMenuTarget={{
-						label: leadGoal ? 'Goal actions' : 'Thread actions',
-						build: titleContextMenu
-					}}
-				>
-				{#if parentThread}
-					<button
-						type="button"
-						class="crumb-btn crumb-btn--thread ws-interactive"
-						data-testid="parent-crumb"
-						title={parentThread.title}
-						onclick={openParentThread}
-					>
-						{parentThread.title}
-					</button>
-					<span class="slash" aria-hidden="true">/</span>
-				{/if}
-
-				{#if leadGoal && !pageOpen}
-					<!-- A goal's page sits under the list of all goals. -->
-					<button type="button" class="crumb-btn ws-interactive" data-testid="goals-crumb" onclick={openAllGoals}>
-						Goals
-					</button>
-					<span class="slash" aria-hidden="true">/</span>
-				{/if}
-
-				{#if renaming && thread}
-					<input
-						type="text"
-						class="header-rename-input"
-						use:autofocusInput
-						bind:value={renameDraft}
-						aria-label="Rename thread"
-						onkeydown={(e) => {
-							if (e.key === 'Enter') {
-								e.preventDefault();
-								void commitRename();
-							} else if (e.key === 'Escape') {
-								e.preventDefault();
-								renaming = false;
-							}
-						}}
-						onblur={() => void commitRename()}
-					/>
-				{:else}
-					<h1 class="thread-title" class:is-unfocused={splitHasFocus} title={headerTitle}>
-						{headerTitle}
-					</h1>
-				{/if}
-				</div>
+					{#if renaming && thread && !pageOpen}
+						<input
+							type="text"
+							class="header-rename-input"
+							use:autofocusInput
+							bind:value={renameDraft}
+							aria-label="Rename thread"
+							onkeydown={(e) => {
+								if (e.key === 'Enter') {
+									e.preventDefault();
+									void commitRename();
+								} else if (e.key === 'Escape') {
+									e.preventDefault();
+									renaming = false;
+								}
+							}}
+							onblur={() => void commitRename()}
+						/>
+					{:else}
+						<h1 class="thread-title" class:is-unfocused={splitHasFocus} title={headerTitle}>
+							{headerTitle}
+						</h1>
+					{/if}
+				{/snippet}
+				<DeskTabStrip
+					title={headerTitle}
+					page={settingsOpen ? 'settings' : goalsOpen ? 'goals' : isDraft ? 'draft' : null}
+					unfocused={splitHasFocus}
+					buildTitleMenu={titleContextMenu}
+					titleMenuLabel={leadGoal ? 'Goal actions' : 'Thread actions'}
+					inner={shownInner}
+				/>
 			{/if}
 		</div>
 
@@ -1352,7 +1322,6 @@
 						aria-haspopup="menu"
 						aria-expanded={menuOpen}
 						onclick={() => {
-							switcherOpen = false;
 							menuOpen = !menuOpen;
 						}}
 					>
@@ -1363,7 +1332,7 @@
 							{#if leadGoal}
 								{@render goalMenu()}
 							{:else}
-								{@render menuRow('edit', 'Rename', startRename)}
+								{@render menuRow('edit', 'Rename', startRename, { keys: shortcutPrefs.formatPrimary('rename-thread') })}
 								{#if (thread.turn_count ?? 0) > 0}
 									{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
 									{@render menuRow(
@@ -1421,23 +1390,22 @@
 		box-sizing: border-box;
 		padding: 0 12px;
 		border-bottom: 1px solid var(--ws-hairline, var(--ws-border-soft));
-		background: var(--ws-canvas-bg);
+		background: var(--ws-tab-track-bg);
 		flex: none;
 		min-width: 0;
 		z-index: 25;
 	}
-	/* Nothing to name: no rule under an empty bar, so the start screen is one surface. */
+	/* Nothing to name: no track and no rule, so the start screen is one surface. */
 	.top-header.is-bare {
+		background: var(--ws-canvas-bg);
 		border-bottom-color: transparent;
-	}
-	.title-block {
-		display: contents;
 	}
 
 	.top-left {
 		display: flex;
 		align-items: center;
 		gap: 6px;
+		align-self: stretch;
 		min-width: 112px;
 		flex: 1 1 auto;
 		overflow: visible;
@@ -1450,87 +1418,36 @@
 		flex-shrink: 0;
 	}
 
-	.switcher-anchor {
-		position: relative;
-		flex: none;
-	}
-
-	.machine-pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		height: 28px;
-		box-sizing: border-box;
-		padding: 0 8px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: 13px;
-		cursor: pointer;
-		max-width: 180px;
-		flex-shrink: 0;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.machine-pill:hover {
-			background: var(--hk-hover);
-		}
-	}
-	.machine-pill:active {
-		transform: scale(0.97);
-	}
-	.machine-pill.is-frozen {
-		color: var(--ws-ink-2);
-	}
-
-	.pill-chev {
-		display: inline-flex;
-		color: var(--hk-text-3);
-		flex: none;
-	}
-
-	.machine-slug {
-		font-weight: 500;
-		font-size: 13px;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
+	/* The crumbs and the title are the shown tab's words: they take the tab's type. */
 	.slash {
 		color: var(--ws-ink-3);
-		font-size: 13px;
+		font-size: inherit;
 		flex: none;
 	}
 
 	/* A crumb above the title: the list the open page belongs to. */
 	.crumb-btn {
 		flex: none;
-		height: 24px;
+		height: 22px;
 		margin: 0 -4px;
 		padding: 0 4px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--ws-ink-2);
+		color: var(--ws-ink-3);
 		font: inherit;
-		font-size: 13.5px;
-		font-weight: 500;
+		font-weight: 400;
 		cursor: pointer;
 	}
-	/* A thread's title as a crumb gives way before the open thread's own. */
-	.crumb-btn--thread {
-		flex: 0 4 auto;
-		min-width: 48px;
-		max-width: 260px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+	/* The way up to a worker's parent. */
+	.crumb-btn--up {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 20px;
+		height: 20px;
+		margin: 0 0 0 -4px;
+		padding: 0;
 	}
 	.crumb-btn:focus-visible {
 		outline: none;
@@ -1545,13 +1462,11 @@
 
 	.thread-title {
 		margin: 0;
-		min-width: 40px;
-		flex: 1 1 40px;
-		font-size: 13.5px;
-		line-height: 19px;
-		font-weight: 600;
-		letter-spacing: -0.015em;
-		color: var(--ws-ink);
+		min-width: 0;
+		flex: 1 1 auto;
+		font: inherit;
+		letter-spacing: normal;
+		color: inherit;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -1560,21 +1475,22 @@
 		color: var(--ws-ink-2);
 	}
 
+	/* The rename field sits inside the shown tab. Its text starts where the title's did. */
 	.header-rename-input {
-		flex: 1 1 0;
-		min-width: 120px;
-		max-width: 380px;
-		height: 28px;
-		padding: 0 8px;
-		border: 1px solid var(--ws-accent);
+		position: relative;
+		z-index: 2;
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 24px;
+		margin: 0 -5px 0 -7px;
+		padding: 0 6px;
+		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-control-bg);
+		background: var(--hk-field);
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-base);
-		font-weight: 500;
 		outline: none;
-		box-shadow: var(--ws-focus-ring);
+		box-shadow: none;
 	}
 
 	.overflow-wrap {

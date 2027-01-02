@@ -179,14 +179,16 @@ export async function auditWorkspaceVisualHealth(
 			}
 
 			// Controls that paint a fill of their own: fields, buttons, choice
-			// cards and the rows of a list box.
+			// cards and the rows of a list box. Active desk tabs (.dt-tab.is-shown)
+			// intentionally carry --ws-canvas-bg over --ws-tab-track-bg so the tab
+			// joins the canvas flush with 7px concave feet (DECISIONS I-2769).
 			const controls: { label: string; bgStack: string[]; parentBgStack: string[] }[] = [];
 			const seen = new Set<string>();
 			for (const el of Array.from(
 				root.querySelectorAll(
 					'input:not([type="hidden"]), select, textarea, button, label:has(> input), ' +
 						'[role="button"], [role="radio"], [role="checkbox"], [role="switch"], ' +
-						'[role="tab"], [role="option"], [role="combobox"], [role="textbox"]'
+						'[role="tab"]:not(.dt-tab.is-shown), [role="option"], [role="combobox"], [role="textbox"]'
 				)
 			)) {
 				const rect = el.getBoundingClientRect();

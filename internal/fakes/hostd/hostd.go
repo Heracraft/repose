@@ -216,6 +216,12 @@ type Fake struct {
 	// answers instead of a blob (SetStopSnapshotError, DECISIONS I-1636).
 	stopSnapErr  string
 	stopPowerCut bool // SetStopPowerCut
+	// snapUnchanged / snapFormat / snapUploaded / snapPacks let tests exercise
+	// incremental snapshot reporting (DECISIONS I-3046).
+	snapUnchanged bool
+	snapFormat    string
+	snapUploaded  uint64
+	snapPacks     []*hostdv1.SnapshotPackInfo
 	// freezeRefuse is the why_not FreezeGuest answers (SetFreezeRefuse, I-2581).
 	freezeRefuse string
 	// freezeDelay simulates slow encrypted disk snapshots in FreezeGuest without
@@ -291,6 +297,23 @@ func (f *Fake) SetStopPowerCut(cut bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopPowerCut = cut
+}
+
+// SetSnapshotUnchanged makes Command_Snapshot return Unchanged=true (DECISIONS I-3046).
+func (f *Fake) SetSnapshotUnchanged(unchanged bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapUnchanged = unchanged
+}
+
+// SetSnapshotIncremental sets format, uploaded_bytes, and packs reported on
+// SnapshotResult, StopResult, and SnapshotDone (DECISIONS I-3046).
+func (f *Fake) SetSnapshotIncremental(format string, uploadedBytes uint64, packs []*hostdv1.SnapshotPackInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snapFormat = format
+	f.snapUploaded = uploadedBytes
+	f.snapPacks = packs
 }
 
 // Reboot models a host restart under hostd (DECISIONS I-645): the boot id
@@ -1153,12 +1176,13 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		}
 		f.mu.Lock()
 		failSnap, cut := f.stopSnapErr, f.stopPowerCut
+		snapFormat, snapUploaded, snapPacks := f.snapFormat, f.snapUploaded, f.snapPacks
 		f.mu.Unlock()
 		if c.StopGuest.SnapshotFirst && f.stateOf(g) == "running" && failSnap != "" {
 			snapErr = failSnap
 		} else if c.StopGuest.SnapshotFirst && f.stateOf(g) == "running" {
 			blob = fmt.Sprintf("%s/%s/%d.img.zst", "user", g.ProjectID, time.Now().UnixNano())
-			f.event(&hostdv1.Event{Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{GuestId: g.GuestID, BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion}}})
+			f.event(&hostdv1.Event{Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{GuestId: g.GuestID, BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, Format: snapFormat, UploadedBytes: snapUploaded, Packs: snapPacks}}})
 		}
 		f.setState(g, "stopping", "")
 		f.setState(g, "stopped", "")
@@ -1167,7 +1191,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 				r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{SnapshotError: snapErr, PowerCut: cut}}
 				return
 			}
-			r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, PowerCut: cut}}
+			r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, PowerCut: cut, Format: snapFormat, UploadedBytes: snapUploaded, Packs: snapPacks}}
 		})
 	case *hostdv1.Command_DestroyGuest:
 		f.mu.Lock()
@@ -1290,6 +1314,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 	case *hostdv1.Command_Snapshot:
 		f.mu.Lock()
 		g, e := get(c.Snapshot.GuestId)
+		snapUnchanged, snapFormat, snapUploaded, snapPacks := f.snapUnchanged, f.snapFormat, f.snapUploaded, f.snapPacks
 		f.mu.Unlock()
 		if e != nil {
 			return e
@@ -1297,10 +1322,15 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		if f.guestdGone(g) {
 			return unresponsive(id, g) // no Freeze without guestd
 		}
+		if snapUnchanged {
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_Snapshot{Snapshot: &hostdv1.SnapshotResult{Unchanged: true}}
+			})
+		}
 		blob := fmt.Sprintf("%s/%s/%d.img.zst", "user", g.ProjectID, time.Now().UnixNano())
-		f.event(&hostdv1.Event{Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{GuestId: g.GuestID, BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion}}})
+		f.event(&hostdv1.Event{Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{GuestId: g.GuestID, BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, Format: snapFormat, UploadedBytes: snapUploaded, Packs: snapPacks}}})
 		return ok(func(r *hostdv1.Result) {
-			r.Payload = &hostdv1.Result_Snapshot{Snapshot: &hostdv1.SnapshotResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion}}
+			r.Payload = &hostdv1.Result_Snapshot{Snapshot: &hostdv1.SnapshotResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, Format: snapFormat, UploadedBytes: snapUploaded, Packs: snapPacks}}
 		})
 	case *hostdv1.Command_Restore:
 		// A digest is checked against the one this fake reported for the

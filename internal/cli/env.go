@@ -25,6 +25,7 @@ const (
 	envNoSpinner       = "REPOSE_NO_SPINNER"
 	envNoForward       = "REPOSE_NO_FORWARD"
 	envNoFastPath      = "REPOSE_NO_FASTPATH"
+	envSSHDirect       = "REPOSE_SSH_DIRECT" // "off" skips direct LAN/VPN probing for owned hosts (I-3042)
 	envNoBrowser       = "REPOSE_NO_BROWSER"
 	envNoInputProxy    = "REPOSE_NO_INPUT_PROXY"    // "1": run and attach become ssh, no drops or Ctrl+V images (I-280)
 	envNoClipboardPath = "REPOSE_NO_CLIPBOARD_PATH" // "1": no path on an image-only clipboard, so Cmd+V pastes nothing (I-341)
@@ -44,7 +45,7 @@ const (
 )
 
 var userEnvVars = []string{
-	envProject, envAPIURL, envTiming, envNoSpinner, envNoForward, envNoFastPath, envNoBrowser,
+	envProject, envAPIURL, envTiming, envNoSpinner, envNoForward, envNoFastPath, envSSHDirect, envNoBrowser,
 	envInGuest, envXDGConfigHome, envClaudeConfigDir,
 	envWaylandDisplay, envDisplay, envNoInputProxy, envNoClipboardPath, envInputProxy, envClipboardPath,
 	envReposeEditor, envToken,

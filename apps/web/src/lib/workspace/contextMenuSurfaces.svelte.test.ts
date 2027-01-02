@@ -86,6 +86,7 @@ import AgentCanvas from './components/canvas/AgentCanvas.svelte';
 import SplitThreadHead from './components/canvas/SplitThreadHead.svelte';
 import SurfaceRail from './components/shell/SurfaceRail.svelte';
 import TopHeader from './components/shell/TopHeader.svelte';
+import { deskTabs } from './deskTabs.svelte';
 
 const mockStore = $state({
 	focusedPane: 'main' as 'main' | 'split',
@@ -109,6 +110,10 @@ const mockStore = $state({
 	goalLogOpen: false,
 	goalNameOf: vi.fn((g: Goal) => g.name || g.text),
 	goalListOpen: false,
+	closeGoalList: vi.fn(),
+	settingsOpen: false,
+	closeSettings: vi.fn(),
+	openSideThread: vi.fn(),
 	getComposerDraft: vi.fn(() => ''),
 	setComposerDraft: vi.fn(),
 	isRewinding: vi.fn(() => false),
@@ -192,7 +197,7 @@ const mockStore = $state({
 	needsYouCount: 0,
 	notifyWhenAway: false,
 	notifyChannelsConfigured: true,
-	readSidebarOrg: vi.fn((fallback?: unknown) => fallback ?? { version: 1, groups: [], threadGroups: {}, pinned: [], workingSince: {} }),
+	readSidebarOrg: vi.fn((fallback?: unknown) => fallback ?? { version: 1, groups: [], threadGroups: {}, pinned: [], workingSince: {}, visitedAt: {}, completedUnseenAt: {} }),
 	commitSidebarOrg: vi.fn(),
 	isThreadCachedResting: vi.fn(() => false),
 	isMachineCollapsed: vi.fn(() => false),
@@ -451,8 +456,7 @@ describe('TopHeader title menu', () => {
 	it('has no menu on a draft or on the list of goals', () => {
 		mockStore.draftNewThread = true;
 		const target = show(TopHeader, { compact: false });
-		const block = target.querySelector('.title-block');
-		expect(block === null || menuOn(block) === null).toBe(true);
+		expect(menuOn(target.querySelector('h1.thread-title'))).toBeNull();
 	});
 
 	it('gives a goal\'s page the shared goal rows without Open, and Copy link before the red row', () => {
@@ -471,7 +475,7 @@ describe('TopHeader title menu', () => {
 		} as Goal;
 		mockStore.goalFor.mockReturnValue(goal as never);
 		const target = show(TopHeader, { compact: false });
-		const entries = menuOn(target.querySelector('.title-block'));
+		const entries = menuOn(target.querySelector('h1.thread-title'));
 		expect(ids(entries)).toEqual([
 			'edit',
 			'pause',
@@ -485,6 +489,100 @@ describe('TopHeader title menu', () => {
 		]);
 		run(entries, 'remove');
 		expect(mockStore.openGoalAction).toHaveBeenCalledWith('remove', goal);
+	});
+});
+
+describe('the header\'s tabs', () => {
+	const tabs = (target: HTMLElement) => [...target.querySelectorAll<HTMLElement>('[role="tab"]')];
+	const press = (el: Element, key: string, init: KeyboardEventInit = {}) =>
+		el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+
+	beforeEach(() => {
+		deskTabs.reset();
+		deskTabs.enter('kanali', 'th-1', { keep: true });
+		deskTabs.enter('kanali', 'th-2', { keep: true });
+		deskTabs.enter('kanali', 'th-3');
+		mockStore.settingsOpen = false;
+	});
+	afterEach(() => {
+		deskTabs.reset();
+		mockStore.settingsOpen = false;
+	});
+
+	it('gives the shown tab one menu: the tab\'s rows, a hairline, the thread\'s rows', () => {
+		const target = show(TopHeader, { compact: false });
+		const entries = menuOn(target.querySelector('[data-testid="desk-tab-shown"]'));
+		expect(ids(entries)).toEqual([
+			'tab-close',
+			'rename',
+			'retitle',
+			'pin',
+			'subscribe',
+			'settle',
+			'find',
+			'copy-link',
+			'delete'
+		]);
+		expect(entries?.[1].type).toBe('separator');
+		expect(pick(entries, 'tab-close').shortcut).toBe('⌥W');
+		// Its words answer as the tab does.
+		expect(ids(menuOn(target.querySelector('h1.thread-title')))).toEqual(ids(entries));
+	});
+
+	it('gives another tab its own rows, and Keep open to the italic one', () => {
+		const target = show(TopHeader, { compact: false });
+		const [, kept, italic] = tabs(target);
+		expect(ids(menuOn(kept))).toEqual(['tab-split', 'tab-close']);
+		const entries = menuOn(italic);
+		expect(ids(entries)).toEqual(['tab-keep', 'tab-split', 'tab-close']);
+		expect(pick(entries, 'tab-close').shortcut).toBeUndefined();
+
+		run(entries, 'tab-keep');
+		expect(deskTabs.find('kanali', 'th-3')?.kept).toBe(true);
+		run(entries, 'tab-split');
+		expect(mockStore.openSideThread).toHaveBeenCalledWith('kanali', 'th-3', { pin: true });
+		run(entries, 'tab-close');
+		expect(deskTabs.has('kanali', 'th-3')).toBe(false);
+	});
+
+	it('opens the menu with Shift+F10 on a tab', () => {
+		const target = show(TopHeader, { compact: false });
+		press(tabs(target)[1], 'F10', { shiftKey: true });
+		expect(contextMenuStore.state?.keyboard).toBe(true);
+		expect(ids(contextMenuStore.state?.entries ?? null)).toEqual(['tab-split', 'tab-close']);
+	});
+
+	it.each([
+		['Workspace settings', () => (mockStore.settingsOpen = true)],
+		['Goals', () => (mockStore.goalListOpen = true)],
+		['New thread', () => (mockStore.draftNewThread = true)]
+	])('keeps the tabs beside the title of %s, and a tab leaves it', (title, open) => {
+		open();
+		const target = show(TopHeader, { compact: false });
+		expect(target.querySelectorAll('h1')).toHaveLength(1);
+		expect(target.querySelector('h1')?.textContent?.trim()).toBe(title);
+		expect(tabs(target)).toHaveLength(3);
+		expect(tabs(target).filter((t) => t.getAttribute('aria-selected') === 'true')).toEqual([]);
+		// The keyboard still has a way into the row.
+		expect(tabs(target).map((t) => t.tabIndex)).toEqual([0, -1, -1]);
+		// The thread under the page cannot stand beside itself.
+		if (!mockStore.draftNewThread) expect(ids(menuOn(tabs(target)[0]))).toEqual(['tab-close']);
+
+		tabs(target)[0].click();
+		expect(mockStore.closeSettings).toHaveBeenCalled();
+		expect(mockStore.closeGoalList).toHaveBeenCalled();
+		expect(mockStore.draftNewThread).toBe(false);
+		expect(mockStore.selectThread).toHaveBeenCalledWith('kanali', 'th-1');
+	});
+
+	it('shows no tab and no title before there is a machine', () => {
+		mockStore.machines = [];
+		mockStore.activeThreadId = undefined;
+		mockStore.activeThread = undefined;
+		mockStore.activeThreadSummary = undefined;
+		const target = show(TopHeader, { compact: false });
+		expect(target.querySelector('[data-testid="desk-tabs"]')).toBeNull();
+		expect(target.querySelector('h1')).toBeNull();
 	});
 });
 

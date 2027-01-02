@@ -34,8 +34,8 @@ import (
 // reproduces the same rows.
 
 // ErrBadSignature is returned when the signature does not verify. The
-// route answers 400 and logs the event type only; the body is never
-// logged (it carries the customer's details).
+// route answers 400; the payload is never parsed or logged before
+// verification succeeds (it may carry customer details or attacker data).
 var ErrBadSignature = errors.New("polar webhook signature is invalid")
 
 // ErrForeign means the event is about a customer or product repose does
@@ -46,6 +46,11 @@ var ErrBadSignature = errors.New("polar webhook signature is invalid")
 // A redelivery after the configuration names the product applies it.
 var ErrForeign = errors.New("polar event is not repose's")
 
+// ErrUserMismatch means a webhook's Polar customer binding, metadata
+// user_id, external customer id, or existing subscription owner disagree
+// about which account the event belongs to.
+var ErrUserMismatch = errors.New("polar event user mismatch")
+
 // ErrDuplicate means the event id was already recorded.
 var ErrDuplicate = errors.New("polar event already processed")
 
@@ -53,6 +58,18 @@ var ErrDuplicate = errors.New("polar event already processed")
 var WebhookEvents = []string{
 	"subscription.created", "subscription.updated", "subscription.active", "subscription.canceled",
 	"subscription.uncanceled", "subscription.revoked", "subscription.past_due", "order.paid",
+}
+
+// WebhookMetricKind maps a webhook event type onto the bounded allowlist
+// of Prometheus metric and log labels. Any empty, unverified, or unknown
+// event type buckets into "unknown".
+func WebhookMetricKind(kind string) string {
+	for _, known := range WebhookEvents {
+		if kind == known {
+			return kind
+		}
+	}
+	return "unknown"
 }
 
 // SignatureSkew is how far a webhook's timestamp may be from now.
@@ -175,15 +192,16 @@ func (w *Webhooks) Handle(ctx context.Context, payload []byte, h WebhookHeaders)
 	if len(w.secrets) == 0 || w.secrets[0] == "" {
 		return "", ErrDisabled
 	}
-	var ev Event
-	if err := json.Unmarshal(payload, &ev); err == nil {
-		kind = ev.Type
-	}
 	if err := w.Verify(h, payload); err != nil {
-		return kind, err
+		return "", err
 	}
+	var ev Event
+	if err := json.Unmarshal(payload, &ev); err != nil {
+		return "", fmt.Errorf("%w: invalid json", ErrBadSignature)
+	}
+	kind = ev.Type
 	if kind == "" {
-		return kind, fmt.Errorf("%w: body has no type", ErrBadSignature)
+		return "", fmt.Errorf("%w: body has no type", ErrBadSignature)
 	}
 	occurred := w.Now().UTC()
 	if t := polarTime(ev.Timestamp); t != nil {
@@ -215,7 +233,7 @@ func (w *Webhooks) Handle(ctx context.Context, payload []byte, h WebhookHeaders)
 	if _, err := w.pool.Exec(ctx, "update billing_events set processed_at = now(), error = null where id = $1", h.ID); err != nil {
 		return kind, err
 	}
-	w.log.Info("polar webhook applied", "event", obs.EventBillingWebhook, "kind", kind, "result", "ok")
+	w.log.Info("polar webhook applied", "event", obs.EventBillingWebhook, "kind", WebhookMetricKind(kind), "result", "ok")
 	return kind, nil
 }
 
@@ -230,13 +248,38 @@ func (w *Webhooks) apply(ctx context.Context, ev *Event) error {
 	return nil
 }
 
-// resolveUser finds the account a Polar object belongs to: the user id
-// the checkout stamped (metadata, then the customer's external id), then
-// the customer id. An unknown one is an error the billing_events row
-// keeps.
-func (w *Webhooks) resolveUser(ctx context.Context, userID uuid.UUID, customerID string) (*store.User, error) {
-	if userID != uuid.Nil {
-		u, err := store.GetUser(ctx, w.pool, userID)
+// resolveUser finds the account a Polar object belongs to. Verified
+// Polar customer bindings (users.billing_customer_id) take precedence;
+// if both a bound customer and metadata.user_id / customer.external_id
+// are present and refer to different users, the event is rejected. Only
+// when no user is bound to customerID yet (such as the first checkout
+// webhook) does resolution fall back to external_id / metadata.user_id.
+func (w *Webhooks) resolveUser(ctx context.Context, metaUID, extUID uuid.UUID, customerID string) (*store.User, error) {
+	if metaUID != uuid.Nil && extUID != uuid.Nil && metaUID != extUID {
+		return nil, fmt.Errorf("%w: %w: metadata.user_id and customer.external_id refer to different users", ErrForeign, ErrUserMismatch)
+	}
+	if customerID != "" {
+		var boundID uuid.UUID
+		err := w.pool.QueryRow(ctx, "select id from users where billing_customer_id = $1", customerID).Scan(&boundID)
+		if err == nil {
+			if metaUID != uuid.Nil && metaUID != boundID {
+				return nil, fmt.Errorf("%w: %w: Polar customer %s belongs to a different user than metadata.user_id", ErrForeign, ErrUserMismatch, customerID)
+			}
+			if extUID != uuid.Nil && extUID != boundID {
+				return nil, fmt.Errorf("%w: %w: Polar customer %s belongs to a different user than customer.external_id", ErrForeign, ErrUserMismatch, customerID)
+			}
+			return store.GetUser(ctx, w.pool, boundID)
+		}
+		if !db.IsNoRows(err) {
+			return nil, err
+		}
+	}
+	uid := extUID
+	if uid == uuid.Nil {
+		uid = metaUID
+	}
+	if uid != uuid.Nil {
+		u, err := store.GetUser(ctx, w.pool, uid)
 		if err == nil {
 			return u, nil
 		}
@@ -247,17 +290,9 @@ func (w *Webhooks) resolveUser(ctx context.Context, userID uuid.UUID, customerID
 	if customerID == "" {
 		return nil, fmt.Errorf("%w: event names no user and no customer", ErrForeign)
 	}
-	var id uuid.UUID
-	err := w.pool.QueryRow(ctx, "select id from users where billing_customer_id = $1", customerID).Scan(&id)
-	if db.IsNoRows(err) {
-		// Not ours: a customer made in Polar's dashboard, or another
-		// product in the same organization.
-		return nil, fmt.Errorf("%w: no user for Polar customer %s", ErrForeign, customerID)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return store.GetUser(ctx, w.pool, id)
+	// Not ours: a customer made in Polar's dashboard, or another
+	// product in the same organization.
+	return nil, fmt.Errorf("%w: no user for Polar customer %s", ErrForeign, customerID)
 }
 
 // subscriptionStatus maps Polar's status onto the subscriptions table's:
@@ -344,8 +379,13 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		}
 		return fmt.Errorf("subscription %s has unknown status %q", ps.ID, ps.Status)
 	}
-	uid, _ := ps.UserID()
-	u, err := w.resolveUser(ctx, uid, ps.CustomerID)
+	metaUID, _ := ps.MetadataUserID()
+	extUID, _ := ps.ExternalUserID()
+	customerID := ps.CustomerID
+	if customerID == "" && ps.Customer != nil {
+		customerID = ps.Customer.ID
+	}
+	u, err := w.resolveUser(ctx, metaUID, extUID, customerID)
 	if err != nil {
 		return err
 	}
@@ -365,10 +405,15 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		if _, err := tx.Exec(ctx, "select 1 from subscriptions where id = $1 for update", ps.ID); err != nil {
 			return err
 		}
-		if cur, err := GetSubscription(ctx, tx, ps.ID); err == nil && cur.SourceModifiedAt != nil && row.SourceModifiedAt != nil && row.SourceModifiedAt.Before(*cur.SourceModifiedAt) {
-			stale = true
-			return nil
-		} else if err != nil && !errors.Is(err, db.ErrNotFound) {
+		if cur, err := GetSubscription(ctx, tx, ps.ID); err == nil {
+			if cur.UserID != u.ID {
+				return fmt.Errorf("%w: %w: subscription %s belongs to a different user", ErrForeign, ErrUserMismatch, ps.ID)
+			}
+			if cur.SourceModifiedAt != nil && row.SourceModifiedAt != nil && row.SourceModifiedAt.Before(*cur.SourceModifiedAt) {
+				stale = true
+				return nil
+			}
+		} else if !errors.Is(err, db.ErrNotFound) {
 			return err
 		}
 		prev, err = upsertSubscription(ctx, tx, row)
@@ -408,7 +453,7 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		return err
 	}
 	if stale {
-		w.log.Info("polar webhook older than the subscription row", "event", obs.EventBillingWebhook, "kind", ev.Type, "result", "stale")
+		w.log.Info("polar webhook older than the subscription row", "event", obs.EventBillingWebhook, "kind", WebhookMetricKind(ev.Type), "result", "stale")
 		return nil
 	}
 	if w.m != nil {
@@ -506,25 +551,28 @@ func (w *Webhooks) orderPaid(ctx context.Context, ev *Event) error {
 	if o.SubscriptionID == "" {
 		return nil
 	}
-	uid := uuid.Nil
+	var metaUID, extUID uuid.UUID
 	if v, _ := o.Metadata["user_id"].(string); v != "" {
-		uid, _ = uuid.Parse(v)
+		metaUID, _ = uuid.Parse(v)
 	}
-	if uid == uuid.Nil && o.Customer != nil {
-		uid, _ = uuid.Parse(o.Customer.ExternalID)
+	if o.Customer != nil && o.Customer.ExternalID != "" {
+		extUID, _ = uuid.Parse(o.Customer.ExternalID)
 	}
-	u, err := w.resolveUser(ctx, uid, o.CustomerID)
+	u, err := w.resolveUser(ctx, metaUID, extUID, o.CustomerID)
 	if err != nil {
 		return err
 	}
 	return db.InTx(ctx, w.pool, func(tx db.Tx) error {
 		subStatus := ""
 		if cur, err := GetSubscription(ctx, tx, o.SubscriptionID); err == nil {
+			if cur.UserID != u.ID {
+				return fmt.Errorf("%w: %w: order %s subscription %s belongs to a different user", ErrForeign, ErrUserMismatch, o.ID, o.SubscriptionID)
+			}
 			subStatus = cur.Status
 		} else if !errors.Is(err, db.ErrNotFound) {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "update subscriptions set status = 'active' where id = $1 and status = 'past_due'", o.SubscriptionID); err != nil {
+		if _, err := tx.Exec(ctx, "update subscriptions set status = 'active' where id = $1 and user_id = $2 and status = 'past_due'", o.SubscriptionID, u.ID); err != nil {
 			return err
 		}
 		if subStatus == StatusTrialing || o.TotalAmount == 0 && subStatus == "" {

@@ -200,9 +200,13 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		// repose runs stays an id: that one is a platform internal
 		// (I-616), and its name is not the user's.
 		var name string
-		err := s.d.Pool.QueryRow(ctx, "select name, $3 = any(features) from hosts where id = $1 and owner_account_id = $2", *p.HostID, u.ID, scheduler.SharedFeature).Scan(&name, &onShared)
+		var localAddrs []string
+		err := s.d.Pool.QueryRow(ctx, "select name, $3 = any(features), local_addrs from hosts where id = $1 and owner_account_id = $2", *p.HostID, u.ID, scheduler.SharedFeature).Scan(&name, &onShared, &localAddrs)
 		if err == nil {
 			out["host_name"] = name
+			if len(localAddrs) > 0 {
+				out["local_addrs"] = localAddrs
+			}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}

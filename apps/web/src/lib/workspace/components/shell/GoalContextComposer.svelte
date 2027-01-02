@@ -143,29 +143,57 @@
 		return () => window.removeEventListener('pointerdown', onDown, true);
 	});
 
+	// Reset machine-bound pickers and caches when the target machine changes.
+	let lastMachine: string | undefined = undefined;
+	$effect(() => {
+		const cur = machine;
+		if (lastMachine !== undefined && lastMachine !== cur) {
+			skills = [];
+			skillsLoadedFor = '';
+			repoFiles = [];
+			hydratedPreviews = {};
+			if (fileSearchTimer) {
+				clearTimeout(fileSearchTimer);
+				fileSearchTimer = null;
+			}
+			if (subPicker === 'skills' || subPicker === 'files' || subPicker === 'threads') {
+				subPicker = null;
+				pickerQuery = '';
+			}
+		}
+		lastMachine = cur;
+	});
+
 	async function ensureSkillsLoaded(): Promise<void> {
-		if (!machine || skillsLoadedFor === machine) return;
+		const target = machine;
+		if (!target || skillsLoadedFor === target) return;
 		skillsLoading = true;
 		try {
-			skills = await api.listSkills(machine);
-			skillsLoadedFor = machine;
+			const loaded = await api.listSkills(target);
+			if (machine !== target) return;
+			skills = loaded;
+			skillsLoadedFor = target;
 		} catch {
+			if (machine !== target) return;
 			skills = [];
 		} finally {
-			skillsLoading = false;
+			if (machine === target) skillsLoading = false;
 		}
 	}
 
 	async function queryRepoFiles(q: string): Promise<void> {
-		if (!machine) return;
+		const target = machine;
+		if (!target) return;
 		filesLoading = true;
 		try {
-			const res = await api.searchFiles(machine, { q: q.trim() });
+			const res = await api.searchFiles(target, { q: q.trim() });
+			if (machine !== target) return;
 			repoFiles = (res.files ?? []).slice(0, 25);
 		} catch {
+			if (machine !== target) return;
 			repoFiles = [];
 		} finally {
-			filesLoading = false;
+			if (machine === target) filesLoading = false;
 		}
 	}
 

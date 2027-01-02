@@ -50,8 +50,16 @@ const noneAbove = "only an agent on this machine can use the agent relay, and re
 // the list once and the caller is resolved again (I-2736). What identifies a
 // thread stays senderOfCaller's: this only makes the list current.
 func (r *Relay) callerAgent(ctx context.Context, caller Caller) (*sample.RelayAgent, []sample.RelayAgent, error) {
+	return r.callerAgentMode(ctx, caller, false)
+}
+
+func (r *Relay) callerAgentStrong(ctx context.Context, caller Caller) (*sample.RelayAgent, []sample.RelayAgent, error) {
+	return r.callerAgentMode(ctx, caller, true)
+}
+
+func (r *Relay) callerAgentMode(ctx context.Context, caller Caller, requireStrongAuth bool) (*sample.RelayAgent, []sample.RelayAgent, error) {
 	all := r.allAgents()
-	a, err := r.senderOfCaller(caller, all)
+	a, err := r.senderOfCallerMode(caller, all, requireStrongAuth)
 	var ref *Refusal
 	if err != nil {
 		ref = AsRefusal(err)
@@ -72,7 +80,7 @@ func (r *Relay) callerAgent(ctx context.Context, caller Caller) (*sample.RelayAg
 		return a, all, err
 	}
 	all = r.allAgents()
-	a, err = r.senderOfCaller(caller, all)
+	a, err = r.senderOfCallerMode(caller, all, requireStrongAuth)
 	return a, all, err
 }
 
@@ -113,6 +121,10 @@ func (r *Relay) inWorkspaceUnit(pid int) bool {
 }
 
 func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.RelayAgent, error) {
+	return r.senderOfCallerMode(caller, all, false)
+}
+
+func (r *Relay) senderOfCallerMode(caller Caller, all []sample.RelayAgent, requireStrongAuth bool) (*sample.RelayAgent, error) {
 	byProc := map[string]int{}
 	byPane := map[int]int{}
 	byWSThread := map[string]int{}
@@ -234,8 +246,13 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 
 	// Shared Workspace daemon (e.g. global plugin on agy ACP or codex app-server)
 	// without a per-session token: only resolve when exactly one Workspace thread
-	// of that agent is currently working; otherwise fail closed.
+	// of that agent is currently working; otherwise fail closed. Privileged
+	// actions like manage_subagent require strong per-thread auth (PID or token)
+	// so a paused/plan child sharing codex app-server can never spoof its parent (I-3050).
 	if wsDaemonAg != "" && !sawTmuxPane && found == nil {
+		if requireStrongAuth {
+			return nil, refuse(CodeForbidden, "cannot verify calling %s thread without a per-thread relay token; shared %s daemon cannot call manage_subagent", wsDaemonAg, wsDaemonAg)
+		}
 		var active []sample.RelayAgent
 		for _, a := range all {
 			if a.ThreadID != "" && a.Agent == wsDaemonAg && a.State == sample.StateWorking {

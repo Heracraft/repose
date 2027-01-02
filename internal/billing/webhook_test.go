@@ -522,3 +522,131 @@ func TestWebhookEndLiftsBillingSuspension(t *testing.T) {
 		}
 	}
 }
+
+// Verify runs before JSON parsing: an invalid signature never returns an
+// attacker-controlled event type, and WebhookMetricKind buckets any unknown
+// type into "unknown".
+func TestWebhookVerifyBeforeParsingType(t *testing.T) {
+	f := newFakePolar()
+	defer f.Close()
+	w := newHooks(t, nil, f, nil, nil)
+
+	payload := []byte(`{"type":"attacker_cardinality_bomb_12345","data":{}}`)
+	kind, err := w.Handle(context.Background(), payload, billing.WebhookHeaders{
+		ID:        "msg_bad",
+		Timestamp: strconv.FormatInt(w.Now().Unix(), 10),
+		Signature: "v1,AAAA",
+	})
+	if !errors.Is(err, billing.ErrBadSignature) {
+		t.Fatalf("bad sig err = %v, want ErrBadSignature", err)
+	}
+	if kind != "" {
+		t.Fatalf("bad sig returned kind %q, want empty string", kind)
+	}
+	for _, known := range billing.WebhookEvents {
+		if got := billing.WebhookMetricKind(known); got != known {
+			t.Errorf("WebhookMetricKind(%q) = %q, want %q", known, got, known)
+		}
+	}
+	for _, bad := range []string{"", "benefit.created", "attacker_cardinality_bomb_12345"} {
+		if got := billing.WebhookMetricKind(bad); got != "unknown" {
+			t.Errorf("WebhookMetricKind(%q) = %q, want unknown", bad, got)
+		}
+	}
+}
+
+// Cross-user mismatches between verified Polar customer binding, metadata
+// user_id, external_id, and existing subscription ownership must be rejected
+// without mutating either account.
+func TestWebhookCrossUserMismatchRejected(t *testing.T) {
+	pool := testdb.Open(t)
+	f := newFakePolar()
+	defer f.Close()
+	w := newHooks(t, pool, f, nil, nil)
+	ctx := context.Background()
+
+	alice := seedAccount(t, pool, "solo", "past_due", "", "")
+	bob := seedAccount(t, pool, "", "none", "", "")
+	// Bind alice to cus_alice and give bob a billing suspension so any wrong
+	// mutation would be immediately observable.
+	if _, err := pool.Exec(ctx, "update users set billing_customer_id = 'cus_alice' where id = $1", alice.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "update users set billing_customer_id = 'cus_bob', billing_status = 'suspended', suspended_at = now(), suspended_reason = 'billing' where id = $1", bob.UserID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. subscription.* where customer_id belongs to alice, metadata.user_id names bob.
+	d1 := subData("sub_x1", alice, "prod_pro_test", "active", map[string]any{
+		"customer_id": "cus_alice",
+		"metadata":    map[string]any{"user_id": bob.UserID.String()},
+		"customer":    map[string]any{"id": "cus_alice", "external_id": alice.UserID.String()},
+	})
+	if err := post(t, w, f, event("subscription.updated", d1)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("customer vs metadata mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// 2. subscription.* where customer_id belongs to alice, external_id names bob (no metadata).
+	d2 := subData("sub_x2", bob, "prod_pro_test", "active", map[string]any{
+		"customer_id": "cus_alice",
+		"metadata":    map[string]any{},
+		"customer":    map[string]any{"id": "cus_alice", "external_id": bob.UserID.String()},
+	})
+	if err := post(t, w, f, event("subscription.updated", d2)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("customer vs external_id mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// 3. subscription.* with unbound customer_id where metadata.user_id != customer.external_id.
+	d3 := subData("sub_x3", alice, "prod_pro_test", "active", map[string]any{
+		"customer_id": "cus_unbound",
+		"metadata":    map[string]any{"user_id": bob.UserID.String()},
+		"customer":    map[string]any{"id": "cus_unbound", "external_id": alice.UserID.String()},
+	})
+	if err := post(t, w, f, event("subscription.created", d3)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("metadata vs external_id mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// 4. subscription.* resolving cleanly to bob, but targeting alice's existing subscription ID.
+	d4 := subData(alice.SubID, bob, "prod_pro_test", "active", map[string]any{
+		"customer_id": "cus_bob",
+		"metadata":    map[string]any{"user_id": bob.UserID.String()},
+		"customer":    map[string]any{"id": "cus_bob", "external_id": bob.UserID.String()},
+	})
+	if err := post(t, w, f, event("subscription.updated", d4)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("subscription owner mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// 5. order.paid where customer_id belongs to alice, metadata.user_id names bob.
+	o1 := map[string]any{
+		"id": "ord_x1", "status": "paid", "paid": true,
+		"customer_id": "cus_alice", "subscription_id": alice.SubID, "total_amount": 2900,
+		"metadata": map[string]any{"user_id": bob.UserID.String()},
+		"customer": map[string]any{"external_id": ""},
+	}
+	if err := post(t, w, f, event("order.paid", o1)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("order customer vs metadata mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// 6. order.paid resolving cleanly to bob, but naming alice's subscription_id.
+	o2 := map[string]any{
+		"id": "ord_x2", "status": "paid", "paid": true,
+		"customer_id": "cus_bob", "subscription_id": alice.SubID, "total_amount": 2900,
+		"metadata": map[string]any{"user_id": bob.UserID.String()},
+		"customer": map[string]any{"external_id": bob.UserID.String()},
+	}
+	if err := post(t, w, f, event("order.paid", o2)); !errors.Is(err, billing.ErrUserMismatch) {
+		t.Fatalf("orderPaid subscription owner mismatch: %v, want ErrUserMismatch", err)
+	}
+
+	// Neither account's billing state nor alice's subscription was mutated.
+	if got := userField(t, pool, alice, "billing_status"); got != "past_due" {
+		t.Fatalf("alice billing_status mutated to %q, want past_due", got)
+	}
+	if got := userField(t, pool, bob, "billing_status"); got != "suspended" {
+		t.Fatalf("bob billing_status mutated to %q, want suspended", got)
+	}
+	sub, err := billing.GetSubscription(ctx, pool, alice.SubID)
+	if err != nil || sub.Status != "past_due" || sub.UserID != alice.UserID {
+		t.Fatalf("alice subscription mutated: %+v %v", sub, err)
+	}
+}

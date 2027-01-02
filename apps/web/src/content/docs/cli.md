@@ -436,6 +436,10 @@ A Linux x86 machine or Mac mini of yours joins your account as a host, and your 
 | `repose host restart`    | On a Mac that is your host: save every machine's memory, restart the Mac, and bring them back. Asks first; `-y`/`--yes` doesn't. `--force` restarts even if a machine can't be saved; it starts fresh. A machine that stopped during the save is named as lost. If you aren't logged in at the Mac's screen, nothing can be saved: it asks whether to restart anyway. `--json` prints each machine's outcome. |
 | `repose host set NAME`   | Change a host's settings. `--freeze on\|off` sets whether a Linux host [freezes idle machines](/docs/secrets#frozen-machines-on-your-own-linux-server); on a host without a TPM chip it asks first. `--voice on\|off` turns [voice dictation](/docs/own-hardware#voice-dictation-on-a-mac) on or off on an Apple silicon Mac (about 830 MB; turning it off deletes the files). `-y`/`--yes` skips prompts; `--json` for JSON. |
 | `repose host hold NAME`  | Hold updates on NAME for `--hours` (default 24, at most 168), except security releases. `--clear` ends the hold. `--json` for JSON. |
+| `repose host storage show` | Show your S3-compatible bucket for owned-host snapshots. Bare `repose host storage` runs this. `--json` for JSON. |
+| `repose host storage set`  | Configure an S3-compatible bucket for owned-host snapshots: `--bucket NAME`, `--region REGION`, optional `--endpoint URL`, `--prefix PREFIX`, and `--no-sse` (for R2 or MinIO). Reads `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, or prompts with hidden secret input. `--json` for JSON. |
+| `repose host storage test` | Check that repose can reach your configured snapshot bucket. `--json` for JSON. |
+| `repose host storage rm`   | Remove your off-host snapshot bucket config. Existing snapshots stay in your bucket. Asks first; `-y`/`--yes` skips the prompt; `--json` for JSON. |
 
 These commands need a login, not `REPOSE_TOKEN`; `repose host ls` also takes a token with `read`.
 
@@ -562,6 +566,7 @@ For a key repose doesn't read, or a `default_agent` it doesn't know, you get a w
 | `REPOSE_TIMING=1`            | Print how long each step of `run` and `attach` took.                                                                                                                                        |
 | `REPOSE_NO_SPINNER=1`        | One line per step instead of a progress line. `TERM=dumb` does the same. Questions are still asked.                                                                                         |
 | `REPOSE_NO_FASTPATH=1`       | Check with the server before every connection instead of reusing the last one. Slower; for when a connection keeps failing.                                                                 |
+| `REPOSE_SSH_DIRECT=off`      | Skip direct LAN and VPN probing for your own hosts and connect through `ssh.repose.run`.                                                                                                    |
 | `REPOSE_NO_BROWSER=1`        | Never open a browser, even with `repose login --browser` or for a link the machine opens while you're attached.                                                                             |
 | `REPOSE_NO_INPUT_PROXY=1`    | Don't copy dropped files or pasted images to the machine; `run` and `attach` hand the terminal straight to `ssh`. `REPOSE_INPUT_PROXY=0` is its old name.                                   |
 | `REPOSE_NO_CLIPBOARD_PATH=1` | On macOS, leave the clipboard alone while you are attached, so `Cmd+V` with only an image on it pastes nothing; `Ctrl+V` still pastes the image. `REPOSE_CLIPBOARD_PATH=0` is its old name. |

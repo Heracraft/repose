@@ -7,6 +7,7 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"math"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -21,15 +22,16 @@ import (
 // per-kind partial (DECISIONS I-291). The partial is a text/template that
 // defines `heading`, `body` (paragraphs separated by a blank line) and,
 // where the kind has them, `link_label` and `link_url` (the primary
-// button), `command` and `command_label` (the mono row), `buttons_label`
-// (an agent_question's reply buttons), `quiet_label` and `quiet_url` (a
-// plain link under the buttons), `meta` (a grey line under the heading),
-// `quote` (tenant text on a sunken block), `preheader` (the inbox
-// preview), `lines` (small print, one a line) and `steps` (title and
-// command, alternating lines). The partials
-// produce plain strings; the HTML layout is html/template, so whatever a
-// tenant wrote (a summary, a project name, a question) is escaped when it
-// is placed, never before.
+// button), `secondary_label` and `secondary_url` (an outlined button
+// beside the primary), `command` and `command_label` (the terminal row),
+// `buttons_label` (an agent_question's reply buttons), `quiet_label` and
+// `quiet_url` (a plain link under the buttons), `meta` (a grey line under
+// the heading), `quote` (tenant text on a sunken block), `preheader` (the
+// inbox preview), `lines` (small print, one a line) and `steps` (title
+// and command, alternating lines). The partials produce plain strings;
+// the HTML layout is html/template, so whatever a tenant wrote (a
+// summary, a project name, a question) is escaped when it is placed,
+// never before.
 //
 //go:embed templates/layout.html templates/layout.txt templates/kinds/*.tmpl
 var templateFS embed.FS
@@ -48,12 +50,15 @@ type content struct {
 	ButtonsLabel string
 	Buttons      []link
 	Primary      *link
+	Secondary    *link
 	Quiet        *link
 	// About is a question's link (I-931): what it is about, a plain link
 	// under the question, so the way to answer stays the main button.
 	About       *link
 	Lines       []string
 	Dashboard   string
+	Workspace   string
+	Download    string
 	Unsubscribe string
 	// Why is the footer's reason for the email, beside the unsubscribe
 	// link: the partial's `why` block, or the agent sentence.
@@ -122,12 +127,17 @@ type Rendered struct {
 
 // kindData is what a kind partial sees.
 type kindData struct {
-	M          Message
-	P          payload
-	Title      string
-	Dashboard  string
-	Billing    string
-	ProjectURL string
+	M            Message
+	P            payload
+	Title        string
+	Subject      string
+	Dashboard    string
+	Billing      string
+	Workspace    string
+	WorkspaceURL string
+	Download     string
+	ProjectURL   string
+	IsTrialCPU   bool
 }
 
 // payload is the account kinds' summary: a small JSON object of the
@@ -289,11 +299,22 @@ func loadTemplates() error {
 	return tmplErr
 }
 
-// partialFor picks the kind's partial; kinds without one are agent or
-// project events and share `agent`.
+// partialFor picks the kind's partial; host and build notices share their
+// dedicated partials, and every remaining project or agent event falls
+// back to `agent`.
 func partialFor(kind string) *texttemplate.Template {
 	if t, ok := kinds[kind]; ok {
 		return t
+	}
+	switch kind {
+	case events.HostDiskHighKind, events.HostOfflineKind, events.HostBackKind:
+		if t, ok := kinds["host_notice"]; ok {
+			return t
+		}
+	case "base_update_failed", "personal_failed":
+		if t, ok := kinds["build_failed"]; ok {
+			return t
+		}
 	}
 	return kinds["agent"]
 }
@@ -311,13 +332,31 @@ func block(t *texttemplate.Template, name string, d kindData) (string, error) {
 	return strings.TrimSpace(b.String()), nil
 }
 
+func workspaceURL(dash, slug string) string {
+	if slug == "" {
+		return dash + "/workspace"
+	}
+	return dash + "/workspace/" + url.PathEscape(slug)
+}
+
 // Heading is the email's heading for m's kind, or "" when its partial
 // has none. Google Chat uses it as a card title (gchat.go).
 func Heading(m Message) string {
 	if err := loadTemplates(); err != nil {
 		return ""
 	}
-	d := kindData{M: m, Title: Title(m), Dashboard: strings.TrimRight(m.Dashboard, "/"), P: payload{}}
+	dash := strings.TrimRight(m.Dashboard, "/")
+	d := kindData{
+		M:            m,
+		Title:        Title(m),
+		Subject:      Subject(m),
+		Dashboard:    dash,
+		Workspace:    dash + "/workspace",
+		WorkspaceURL: workspaceURL(dash, m.Project),
+		Download:     dash + "/download",
+		IsTrialCPU:   m.Kind == "abuse_stopped" && strings.Contains(m.Summary, "free cloud trial"),
+		P:            payload{},
+	}
 	h, err := block(partialFor(m.Kind), "heading", d)
 	if err != nil {
 		return ""
@@ -330,9 +369,20 @@ func Render(m Message) (Rendered, error) {
 	if err := loadTemplates(); err != nil {
 		return Rendered{}, err
 	}
-	d := kindData{M: m, Title: Title(m), Dashboard: strings.TrimRight(m.Dashboard, "/")}
-	d.Billing = d.Dashboard + "/billing"
-	d.ProjectURL = m.ProjectURL()
+	dash := strings.TrimRight(m.Dashboard, "/")
+	subj := Subject(m)
+	d := kindData{
+		M:            m,
+		Title:        Title(m),
+		Subject:      subj,
+		Dashboard:    dash,
+		Billing:      dash + "/billing",
+		Workspace:    dash + "/workspace",
+		WorkspaceURL: workspaceURL(dash, m.Project),
+		Download:     dash + "/download",
+		ProjectURL:   m.ProjectURL(),
+		IsTrialCPU:   m.Kind == "abuse_stopped" && strings.Contains(m.Summary, "free cloud trial"),
+	}
 	if events.AccountKinds[m.Kind] && strings.HasPrefix(strings.TrimSpace(m.Summary), "{") {
 		var p payload
 		if err := json.Unmarshal([]byte(m.Summary), &p); err == nil {
@@ -343,7 +393,12 @@ func Render(m Message) (Rendered, error) {
 		d.P = payload{}
 	}
 	t := partialFor(m.Kind)
-	c := content{Subject: Subject(m), Dashboard: d.Dashboard}
+	c := content{
+		Subject:   subj,
+		Dashboard: d.Dashboard,
+		Workspace: d.Workspace,
+		Download:  d.Download,
+	}
 	// Account mail is transactional: no unsubscribe line, whatever the
 	// message carries (the outbox sets none, but the template is the last
 	// word).
@@ -387,12 +442,23 @@ func Render(m Message) (Rendered, error) {
 	if err != nil {
 		return Rendered{}, err
 	}
-	url, err := block(t, "link_url", d)
+	linkURL, err := block(t, "link_url", d)
 	if err != nil {
 		return Rendered{}, err
 	}
-	if label != "" && url != "" {
-		c.Primary = &link{Label: label, URL: url}
+	if label != "" && linkURL != "" {
+		c.Primary = &link{Label: label, URL: linkURL}
+	}
+	slabel, err := block(t, "secondary_label", d)
+	if err != nil {
+		return Rendered{}, err
+	}
+	surl, err := block(t, "secondary_url", d)
+	if err != nil {
+		return Rendered{}, err
+	}
+	if slabel != "" && surl != "" {
+		c.Secondary = &link{Label: slabel, URL: surl}
 	}
 	qlabel, err := block(t, "quiet_label", d)
 	if err != nil {
@@ -439,9 +505,9 @@ func Render(m Message) (Rendered, error) {
 	if len(c.Buttons) == 0 {
 		c.ButtonsLabel = ""
 	}
-	// The agent's link (I-931) is the main button of a message, with the
-	// way to the project a plain link under it; a question shows it under
-	// the question and keeps its own way to answer.
+	// The agent's link (I-931) is the main button of a message, shifting
+	// the Workspace button beside it as secondary; a question shows the
+	// link plainly under the quote so its answers stay primary.
 	if l := m.Link; l.Set() && m.Kind != QuestionClosedKind {
 		lk := &link{Label: l.Button(), URL: l.URL}
 		switch {
@@ -450,7 +516,11 @@ func Render(m Message) (Rendered, error) {
 		case c.Primary == nil:
 			c.Primary = lk
 		default:
-			c.Quiet, c.Primary = c.Primary, lk
+			if c.Secondary == nil {
+				c.Secondary, c.Primary = c.Primary, lk
+			} else {
+				c.Quiet, c.Primary = c.Primary, lk
+			}
 		}
 	}
 	var h, x bytes.Buffer

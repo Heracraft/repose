@@ -87,7 +87,9 @@ export type ErrorCode =
 	// Freeze-on-swap and thaw admission refusals (DECISIONS I-2581, I-2582).
 	| 'host_busy'
 	| 'freeze_refused'
-	| 'swap_freeze_failed';
+	| 'swap_freeze_failed'
+	// BYO S3 snapshot bucket probe refusal (DECISIONS I-3048).
+	| 'storage_probe_failed';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -595,6 +597,8 @@ export interface OwnedHost {
 	running_limit?: number;
 	/** Snapshots kept on its disk, which removing it deletes (I-1542). */
 	snapshots?: number;
+	/** True when the account configured BYO S3 off-host snapshot storage (I-3048). */
+	has_remote_storage?: boolean;
 	/** A Mac that parks its machines before a restart, so Restart keeps
 	 * their memory (I-1690). */
 	can_restart?: boolean;
@@ -650,6 +654,29 @@ export interface HostUpdateReport {
 	version?: string;
 	from?: string;
 	at: string;
+}
+
+/** GET/PUT/DELETE /hosts/storage: optional BYO S3 bucket for owned-host snapshots (I-3048). */
+export interface HostStorage {
+	configured: boolean;
+	bucket?: string;
+	region?: string;
+	endpoint?: string;
+	prefix?: string;
+	disable_sse?: boolean;
+	access_key_hint?: string;
+	updated_at?: string;
+}
+
+/** PUT /hosts/storage request body (I-3048). */
+export interface PutHostStorageRequest {
+	bucket: string;
+	region: string;
+	endpoint?: string;
+	prefix?: string;
+	access_key_id: string;
+	secret_access_key: string;
+	disable_sse?: boolean;
 }
 
 /** hosts.state: `registering` is minted and never used, `unreachable` is

@@ -16,7 +16,10 @@
 //                       to that guest port.
 //   --serial socket=PATH  the guest's console (hvc0) on a unix socket.
 //   --kernel --initramfs --cmdline --cpus boot=N --memory size=NM
-//   --disk path=P[,readonly=on]... (in order: vda, vdb)
+//   --disk path=P[,readonly=on]... (in order: vda, vdb). A read-only disk
+//                       whose path is a socket is a network block device
+//                       (NBD): the root of a machine whose image is still
+//                       arriving (internal/hostd/basedisk, DECISIONS I-2678).
 //   --net tap=T,mac=M   a file-handle NIC: unixgram to NETDIR/T.sock, the
 //                       first datagram "VFKT" (vfkit's protocol), then one
 //                       Ethernet frame a datagram. Without --net-dir it is
@@ -389,6 +392,24 @@ var consoleClients: [Int32] = []
 // cleanly against macOS 14/15 SDKs as well as macOS 27+.
 var gpuControllerObj: AnyObject? = nil
 
+// socketAt is the socket path names, itself or by a link; nil for a file.
+func socketAt(_ path: String) -> String? {
+  var st = stat()
+  guard stat(path, &st) == 0, st.st_mode & S_IFMT == S_IFSOCK else { return nil }
+  return URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+}
+
+// The framework connects again by itself when the server comes back; this
+// only says so in the machine's log.
+final class RootDelegate: NSObject, VZNetworkBlockDeviceStorageDeviceAttachmentDelegate {
+  func attachmentWasConnected(_ a: VZNetworkBlockDeviceStorageDeviceAttachment) { say("event=root_connected") }
+  func attachment(_ a: VZNetworkBlockDeviceStorageDeviceAttachment, didEncounterError e: Error) {
+    say("event=root_error err=\((e as NSError).code)")
+  }
+}
+let rootDelegate = RootDelegate()
+var rootIsNBD = false
+
 func openDiskAttachment(_ d: Disk, cache: VZDiskImageCachingMode, sync: VZDiskImageSynchronizationMode) throws -> VZDiskImageStorageDeviceAttachment {
   // Immediate --restore after a prior VM process exited can briefly race
   // Virtualization.framework's APFS storage file lock release (~0.5 s settle).
@@ -407,7 +428,6 @@ func openDiskAttachment(_ d: Disk, cache: VZDiskImageCachingMode, sync: VZDiskIm
   }
   throw lastErr!
 }
-
 func configuration() -> VZVirtualMachineConfiguration {
   let c = VZVirtualMachineConfiguration()
   let bl = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: spec.kernel))
@@ -419,6 +439,15 @@ func configuration() -> VZVirtualMachineConfiguration {
   c.platform = platform()
   do {
     c.storageDevices = try spec.disks.map { d in
+      if d.readOnly, let sock = socketAt(d.path) {
+        var u = URLComponents()
+        u.scheme = "nbd+unix"; u.host = ""; u.path = "/"
+        u.queryItems = [URLQueryItem(name: "socket", value: sock)]
+        let a = try VZNetworkBlockDeviceStorageDeviceAttachment(url: u.url!, timeout: 30, isForcedReadOnly: true, synchronizationMode: .none)
+        a.delegate = rootDelegate
+        rootIsNBD = true
+        return VZVirtioBlockDeviceConfiguration(attachment: a)
+      }
       let cache: VZDiskImageCachingMode = d.readOnly ? .automatic : ["cached": .cached, "uncached": .uncached][spec.diskCache] ?? .automatic
       let sync: VZDiskImageSynchronizationMode = d.readOnly ? .full : ["fsync": .fsync, "none": .none][spec.diskSync] ?? .full
       let a = try openDiskAttachment(d, cache: cache, sync: sync)
@@ -512,6 +541,11 @@ func pressPower() -> String? {
 // save writes the paused VM to dir: VZ's state file and the argv and
 // machine identifier a restore needs.
 func save(_ dir: String, _ done: @escaping (String?) -> Void) {
+  if rootIsNBD {
+    say("event=save_refused reason=nbd_root")
+    done("nbd_root: cannot save a VM while its root is a network block device; stop and start it once the image is whole")
+    return
+  }
   #if HAS_VZ_CUSTOM_VIRTIO_DEVICE
   if #available(macOS 27.0, *), let ctrl = gpuControllerObj as? ReposeVirtioGPUController,
      ctrl.hasActiveGPUMappings() {
@@ -853,7 +887,7 @@ term.resume()
 
 startConsole()
 let t0 = now()
-say("event=launch pid=\(getpid()) restore=\(restoreDir != nil) cpus=\(vmConfig.cpuCount) mem_mib=\(spec.memMiB) gpu=\(spec.gpu) net=\(spec.netDir.isEmpty ? "nat" : "switch") shares=\(spec.shares.count) disk=\(spec.diskCache)/\(spec.diskSync)")
+say("event=launch pid=\(getpid()) restore=\(restoreDir != nil) cpus=\(vmConfig.cpuCount) mem_mib=\(spec.memMiB) gpu=\(spec.gpu) nbd=\(rootIsNBD) net=\(spec.netDir.isEmpty ? "nat" : "switch") shares=\(spec.shares.count) disk=\(spec.diskCache)/\(spec.diskSync)")
 if let dir = restoreDir {
   let stateURL = URL(fileURLWithPath: dir + "/vz.state")
   // macOS Virtualization.framework checks the APFS exclusive storage lock

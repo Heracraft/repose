@@ -36,6 +36,12 @@ func (m *Manager) onArriving(id string) bool {
 	return m.d.Arriving != nil && m.d.Arriving.OnImage(m.guestDir(id))
 }
 
+// onNBD reports whether id's running VM still reads its root from a Mac NBD
+// socket (including after the image finishes, until the VM's next cold start).
+func (m *Manager) onNBD(id string) bool {
+	return basedisk.OnNBD(m.guestDir(id))
+}
+
 // arrivingRoot gives g a root on the image that arrives in b. When it can
 // not, the start waits for the whole image.
 func (m *Manager) arrivingRoot(ctx context.Context, g *state.Guest, dir string, b baseimg.Bundle) (baseimg.Bundle, string, error) {
@@ -148,7 +154,7 @@ func errLeft() *Error {
 
 // dropArriving fails the reads g's hypervisor waits for, so that it can end.
 func (m *Manager) dropArriving(ctx context.Context, g *state.Guest) {
-	if m.d.Arriving != nil && isErofs(g) && m.d.Images != nil && m.onArriving(g.GuestID) {
+	if m.d.Arriving != nil && isErofs(g) && m.d.Images != nil && (m.onArriving(g.GuestID) || m.onNBD(g.GuestID)) {
 		m.d.Arriving.Drop(ctx, m.d.Images.BundleDir(g.BaseVersion), g.GuestID)
 	}
 }

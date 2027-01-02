@@ -51,10 +51,11 @@ import {
 } from './sidecar';
 import { DesktopTray } from './tray';
 import {
+	extractRendererOrigin,
 	isAllowedExternalUrl,
-	isTrustedDaemonUrl,
 	parseDeepLink,
 	sanitizeLoopbackSubframeHeaders,
+	shouldAttachDaemonAuthHeader,
 	type DeepLinkTarget
 } from './urlSafety';
 import {
@@ -280,16 +281,19 @@ let bootstrapSnapshotSent = false;
 // Kick off sidecar spawn + in-memory static renderer asset preload immediately,
 // overlapping with Electron's Chromium initialization (~55ms) so both are
 // already ready by the time app.whenReady() resolves.
+const devUrl = process.env.REPOSE_DESKTOP_DEV_URL?.trim();
+const devRendererOrigin = devUrl ? extractRendererOrigin(devUrl) : null;
+
 const modeArg = getArgValue('--mode') as SidecarOptions['mode'] | undefined;
 const sidecarOpts: SidecarOptions = {
 	mode: modeArg || (process.env.REPOSE_DESKTOP_MODE as SidecarOptions['mode']) || 'auto',
 	workspaceUrl: getArgValue('--workspace-url') || process.env.REPOSE_WORKSPACE_URL,
 	localDir: getArgValue('--local-dir') || process.env.REPOSE_LOCAL_DIR,
 	apiUrl: getArgValue('--api-url') || process.env.REPOSE_API_URL,
+	allowedOrigins: devRendererOrigin ? [devRendererOrigin] : undefined,
 	resourcesPath: process.resourcesPath,
 	appRoot
 };
-const devUrl = process.env.REPOSE_DESKTOP_DEV_URL?.trim();
 
 if (!devUrl) {
 	rendererStore.warmSyncIndexAndAsyncAssets();
@@ -331,7 +335,10 @@ const quitLifecycle = new QuitLifecycleController({
 	platform: process.platform,
 	isHeadless,
 	registerFlushCompleteListener: (cb) => {
-		const listener = (_ev: Electron.IpcMainEvent, id: string) => cb(id);
+		const listener = (ev: Electron.IpcMainEvent, id: string) => {
+			if (!trustedWebContentsIds.has(ev.sender.id)) return;
+			cb(id);
+		};
 		ipcMain.on('desktop:flush-complete', listener);
 		return () => {
 			ipcMain.removeListener('desktop:flush-complete', listener);
@@ -470,15 +477,11 @@ function hardenWebContents(win: BrowserWindow, allowedOrigin: string): void {
 	});
 
 	wc.on('will-navigate', (event, targetUrl) => {
-		try {
-			const parsed = new URL(targetUrl);
-			if (parsed.origin === allowedOrigin) return;
-			event.preventDefault();
-			if (isAllowedExternalUrl(targetUrl)) {
-				void shell.openExternal(targetUrl);
-			}
-		} catch {
-			event.preventDefault();
+		const targetOrigin = extractRendererOrigin(targetUrl);
+		if (targetOrigin && targetOrigin === allowedOrigin) return;
+		event.preventDefault();
+		if (isAllowedExternalUrl(targetUrl)) {
+			void shell.openExternal(targetUrl);
 		}
 	});
 }
@@ -722,7 +725,7 @@ function createMainWindow(): BrowserWindow {
 		});
 	}
 
-	const allowedOrigin = new URL(rendererBaseUrl).origin;
+	const allowedOrigin = extractRendererOrigin(rendererBaseUrl) ?? RENDERER_PROTOCOL_ORIGIN;
 	hardenWebContents(win, allowedOrigin);
 	attachWindowRecovery(win, true);
 
@@ -870,7 +873,7 @@ function openPopOutBrowserWindow(machine: string): BrowserWindow {
 		});
 	}
 
-	const allowedOrigin = new URL(rendererBaseUrl).origin;
+	const allowedOrigin = extractRendererOrigin(rendererBaseUrl) ?? RENDERER_PROTOCOL_ORIGIN;
 	hardenWebContents(win, allowedOrigin);
 	attachWindowRecovery(win, false);
 	popoutWindows.set(machine, win);
@@ -885,6 +888,10 @@ function openPopOutBrowserWindow(machine: string): BrowserWindow {
 
 function registerIPC(): void {
 	ipcMain.on('desktop:get-info', (event) => {
+		if (!trustedWebContentsIds.has(event.sender.id)) {
+			event.returnValue = null;
+			return;
+		}
 		const ep = sidecar.info;
 		let popout: { kind: 'browser'; machine: string } | null = null;
 		try {
@@ -1228,7 +1235,8 @@ function registerIPC(): void {
 		return { ok: true };
 	});
 
-	ipcMain.on('desktop:needs-you-count', (_event, count: number) => {
+	ipcMain.on('desktop:needs-you-count', (event, count: number) => {
+		if (!trustedWebContentsIds.has(event.sender.id)) return;
 		const n = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
 		if (typeof app.setBadgeCount === 'function') {
 			try {
@@ -1241,6 +1249,7 @@ function registerIPC(): void {
 	});
 
 	ipcMain.on('desktop:workspace-ready', (event, meta: Record<string, unknown>) => {
+		if (!trustedWebContentsIds.has(event.sender.id)) return;
 		workspaceReadySeen = true;
 		quitLifecycle.markMainWindowWorkspaceReady(event.sender.id);
 		writeBenchEvent('workspace_ready', meta);
@@ -1262,17 +1271,30 @@ function registerIPC(): void {
 	});
 }
 
+function getAllowedRendererOrigins(): Set<string> {
+	const origins = new Set<string>();
+	if (devRendererOrigin) {
+		origins.add(devRendererOrigin);
+	} else {
+		origins.add(RENDERER_PROTOCOL_ORIGIN);
+	}
+	return origins;
+}
+
 function attachDaemonAuthHeaderHook(): void {
 	const ep = sidecar.info;
 	const authValue = `Bearer ${ep.token}`;
+	const allowedOrigins = getAllowedRendererOrigins();
 	const filter = {
 		urls: [`http://${ep.addr}/desktop/v1/*`, `ws://${ep.addr}/desktop/v1/*`]
 	};
 	session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
-		const trusted =
-			typeof details.webContentsId === 'number' &&
-			trustedWebContentsIds.has(details.webContentsId) &&
-			isTrustedDaemonUrl(details.url, ep.addr);
+		const trusted = shouldAttachDaemonAuthHeader(
+			details,
+			ep.addr,
+			trustedWebContentsIds,
+			allowedOrigins
+		);
 		if (trusted) {
 			details.requestHeaders['Authorization'] = authValue;
 		}

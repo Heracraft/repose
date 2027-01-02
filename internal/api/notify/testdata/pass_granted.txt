@@ -1,8 +1,13 @@
 Your Plus pass is active
 
-Runs until 27 December 2026. No card, and we do not charge you when it ends.
+Your pass runs until 27 December 2026. You need no card, and we charge nothing when it ends.
 
-Open projects: https://repose.run/projects
+Open Workspace: https://repose.run/workspace
+
+Download Desktop: https://repose.run/download
+
+Or start from your terminal
+  repose run
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

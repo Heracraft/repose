@@ -219,7 +219,7 @@ func (m *Manager) apply(ctx context.Context, commandID string, c *hostdv1.ApplyC
 	}
 	if sw.NeedsReboot {
 		// force_reboot: snapshot, stop, adopt the closure, start.
-		if _, err := m.snapshotGuest(ctx, g, "stop"); err != nil {
+		if _, err := m.snapshotGuest(ctx, g, "stop", "", false); err != nil {
 			return nil, err
 		}
 		if _, err := m.stopGuest(ctx, g, 0, false); err != nil {

@@ -1,4 +1,5 @@
+{{define "preheader"}}Choose a plan{{if .P.Has "hold_until"}} before {{.P.Date "hold_until"}}{{end}} to claim your seat.{{end}}
 {{define "heading"}}A seat is yours{{end}}
-{{define "body"}}A seat on repose is held for you{{if .P.Has "hold_until"}} until {{.P.Date "hold_until"}}{{else}} for 72 hours{{end}}. Choose a plan before then and it is yours. Seven days are free, with a card at checkout.{{end}}
+{{define "body"}}We are holding a seat for you{{if .P.Has "hold_until"}} until {{.P.Date "hold_until"}}{{else}} for 72 hours{{end}}. Choose a plan before then to claim it. Every hosted plan starts with 7 days free.{{end}}
 {{define "link_label"}}Choose a plan{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}

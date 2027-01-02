@@ -62,13 +62,13 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `read`: config and secrets | `GET /projects/:id/config`, `GET /projects/:id/config/revisions`, `GET /me/config`, `GET /me/config/revisions`, `GET /projects/:id/secrets`, `GET /me/secrets` (names only) |
 | `read`: triggers and webhooks | `GET /projects/:id/webhooks`, `GET /projects/:id/webhooks/:name`, `GET /projects/:id/triggers`, `GET /projects/:id/triggers/:name`, `GET /projects/:id/trigger-runs`, `GET /projects/:id/trigger-runs/:run_id`, `GET /trigger-runs` |
 | `read`: snapshots and questions | `GET /projects/:id/snapshots`, `GET /snapshots`, `GET /projects/:id/questions`, `GET /questions` |
-| `read`: hosts and connectors | `GET /hosts`, `GET /hosts/:id/ops/:op_id`, `GET /connectors/kinds`, `GET /me/connectors`, `GET /me/connectors/:name`, `GET /me/connectors/:name/grants`, `GET /me/connectors/:name/setup`, `GET /projects/:id/connectors`, `GET /projects/:id/connector-grants` |
+| `read`: hosts and connectors | `GET /hosts`, `GET /hosts/storage`, `GET /hosts/:id/ops/:op_id`, `GET /connectors/kinds`, `GET /me/connectors`, `GET /me/connectors/:name`, `GET /me/connectors/:name/grants`, `GET /me/connectors/:name/setup`, `GET /projects/:id/connectors`, `GET /projects/:id/connector-grants` |
 | `projects` | `POST /projects`, `PATCH /projects/:id`, `PUT /projects/:id/relay`, `DELETE /projects/:id`, `POST /projects/:id/start`, `POST /projects/:id/stop`, `POST /projects/:id/wake`, `POST /projects/:id/freeze`, `POST /projects/:id/agents`, `POST /projects/:id/resize`, `POST /projects/restore`, `POST /projects/:id/snapshots`, `POST /projects/:id/snapshots/:sid/restore` |
 | `config`   | `PUT /projects/:id/config`, `POST /projects/:id/config/revisions/:rev/apply`, `PUT /me/config` |
 | `secrets`  | `PUT /projects/:id/secrets/:name`, `DELETE /projects/:id/secrets/:name`, `PUT /me/secrets/:name`, `DELETE /me/secrets/:name` |
 | `triggers` | `POST /projects/:id/triggers`, `DELETE /projects/:id/triggers/:name`, `POST /projects/:id/triggers/:name/fire`, `POST /projects/:id/webhooks`, `DELETE /projects/:id/webhooks/:name`, `POST /projects/:id/webhooks/:name/rotate` |
 | `agents`   | `POST /projects/:id/say`, `POST /projects/:id/questions/:qid/answer`, `POST /projects/:id/questions/:qid/cancel`, `POST /projects/:id/questions/:qid/hold` |
-| no token (log in) | `POST /me/connectors`, `PATCH /me/connectors/:name`, `DELETE /me/connectors/:name`, `POST /me/connectors/:name/check`, `PUT /me/connectors/:name/projects`, `PUT /me/connectors/:name/standing`, `GET /connectors/github/install-url`, `POST /connectors/github/setup`, `GET /connectors/github/repos`, `POST /projects/:id/connector-grants`, `DELETE /projects/:id/connector-grants/:grant_id` |
+| no token (log in) | `PUT /hosts/storage`, `POST /hosts/storage/test`, `DELETE /hosts/storage`, `POST /me/connectors`, `PATCH /me/connectors/:name`, `DELETE /me/connectors/:name`, `POST /me/connectors/:name/check`, `PUT /me/connectors/:name/projects`, `PUT /me/connectors/:name/standing`, `GET /connectors/github/install-url`, `POST /connectors/github/setup`, `GET /connectors/github/repos`, `POST /projects/:id/connector-grants`, `DELETE /projects/:id/connector-grants/:grant_id` |
 
 ## Request bodies
 
@@ -91,6 +91,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `POST /projects/:id/webhooks` | `{name, target, allow_start?}`. `target` is `PORT` or `PORT/PATH`. |
 | `POST /projects/:id/say` | `{text, agent?}`. Reaches an interactive agent window or windowless Claude Code inbox. `agent` names the window; without it, the machine's one agent gets it. Headless trigger runs (`headless: true` on `GET /projects/:id/trigger-runs`) take no messages; fire a new run or start an interactive agent with `POST /projects/:id/agents`. |
 | `POST /projects/:id/questions/:qid/answer` | `{answer}`, one of the question's options when it has them. A question for a secret takes `{value}`, base64. |
+| `PUT /hosts/storage` | `{bucket, region, endpoint?, prefix?, access_key_id, secret_access_key, disable_sse?}`. Set `disable_sse: true` for R2 or MinIO. Leave keys blank on edit to keep them. |
 
 ```
 curl -X POST https://api.repose.run/v1/projects/$ID/resize \

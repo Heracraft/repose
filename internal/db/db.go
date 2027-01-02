@@ -117,6 +117,9 @@ const (
 	// time. 1834 after the decision, away from the run of numbers other
 	// branches add to.
 	LockConnectors int64 = 1834
+	// LockSnapshotScheduler picks the one replica that runs the active
+	// off-site snapshot scheduler every 15 minutes (DECISIONS I-3047).
+	LockSnapshotScheduler int64 = 3047
 )
 
 // TryLock takes a session-level advisory lock on a dedicated connection

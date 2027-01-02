@@ -333,10 +333,15 @@ func macHostInstall(ctx context.Context, e *Env, argument string, h *Host, argum
 			return exitf(ExitGeneric, "%s", macInstallFailed("Repose", fmt.Errorf("%s: %v", filepath.Base(s[0]), err), argumentPath, hostName))
 		}
 	}
+	// Best-effort macOS Application Firewall allowlist so headless Macs accept
+	// direct LAN/VPN SSH on :22220 without a GUI prompt (DECISIONS I-3041).
+	hostdBin := filepath.Join(ver, "hostd")
+	_ = macSudo("/usr/libexec/ApplicationFirewall/socketfilterfw", "--add", hostdBin)
+	_ = macSudo("/usr/libexec/ApplicationFirewall/socketfilterfw", "--unblockapp", hostdBin)
 	if leftovers {
 		// hostd's Reconcile stops no guest on a state that lists none (the
 		// day-2 review of I-2010), so the install stops them here.
-		for _, j := range macGuestJobs(p, []string{"gui/" + strconv.Itoa(os.Getuid()), "system"}) {
+		for _, j := range append(macGuestJobs(p, []string{"gui/" + strconv.Itoa(os.Getuid()), "system"}), macBaseJobs(p)...) {
 			_ = macSudo("/bin/launchctl", "kill", "SIGKILL", j)
 			_ = macSudo("/bin/launchctl", "bootout", j)
 		}
@@ -525,6 +530,11 @@ func macHostRemove(e *Env) error {
 			_ = macSudo("/bin/launchctl", "bootout", j)
 		}
 	}
+	// Stop any base-image NBD servers after the machines that read from them.
+	for _, j := range macBaseJobs(p) {
+		_ = macSudo("/bin/launchctl", "kill", "SIGKILL", j)
+		_ = macSudo("/bin/launchctl", "bootout", j)
+	}
 	// The login shares are disk images attached under the root.
 	mounts := macMountsUnder(p.Root)
 	if len(mounts) > 0 {
@@ -648,6 +658,34 @@ func macGuestJobs(p machost.Paths, doms []string) []string {
 		if !slices.ContainsFunc(jobs, func(j string) bool { return strings.HasSuffix(j, "/"+label) }) {
 			add(doms[0] + "/" + label)
 		}
+	}
+	return jobs
+}
+
+// macBaseJobs are the system launchd jobs ("system/<label>") serving Ubuntu
+// images that are still arriving (internal/hostd/basedisk).
+func macBaseJobs(p machost.Paths) []string {
+	seen := map[string]bool{}
+	var jobs []string
+	add := func(label string) {
+		j := "system/" + label
+		if !seen[j] {
+			seen[j] = true
+			jobs = append(jobs, j)
+		}
+	}
+	if out, err := macExec("/bin/launchctl", "print", "system"); err == nil {
+		for _, label := range launchdLabels(out, machost.BasePrefix) {
+			add(label)
+		}
+	}
+	ents, _ := os.ReadDir(macFS(p.Launchd()))
+	for _, ent := range ents {
+		label, ok := strings.CutSuffix(ent.Name(), ".plist")
+		if !ok || !strings.HasPrefix(label, machost.BasePrefix) {
+			continue
+		}
+		add(label)
 	}
 	return jobs
 }

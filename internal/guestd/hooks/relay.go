@@ -57,6 +57,11 @@ type SpawnRelay interface {
 	SpawnAs(ctx context.Context, caller relay.Caller, req relay.SpawnRequest) (relay.SpawnResult, error)
 }
 
+// ManageSubagentRelay is an optional extension of Relay for manage_subagent (DECISIONS I-3050).
+type ManageSubagentRelay interface {
+	ManageSubagentAs(ctx context.Context, caller relay.Caller, req relay.ManageSubagentRequest) (relay.ManageSubagentResult, error)
+}
+
 // FilteredListRelay is an optional extension of Relay for scoped/queried
 // agents_list responses (DECISIONS I-2632).
 type FilteredListRelay interface {
@@ -162,6 +167,18 @@ func (s *Server) SetRelay(rl Relay) {
 		s.mux.HandleFunc("POST /relay/delegate", handleDelegate)
 		// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 		s.mux.HandleFunc("POST /relay/spawn", handleDelegate)
+	}
+	if msr, hasManage := rl.(ManageSubagentRelay); hasManage {
+		s.mux.HandleFunc("POST /relay/subagent/manage", func(w http.ResponseWriter, r *http.Request) {
+			var req relay.ManageSubagentRequest
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req) != nil {
+				s.reject(w, r, http.StatusBadRequest, "malformed_json")
+				return
+			}
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(20 * time.Second))
+			out, err := msr.ManageSubagentAs(r.Context(), callerOf(r), req)
+			relayAnswer(w, out, err)
+		})
 	}
 	if hasWS {
 		s.mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, r *http.Request) {

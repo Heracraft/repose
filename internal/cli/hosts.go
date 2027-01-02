@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 )
 
 // Hardware of your own (DECISIONS I-1366, I-1370): `repose host
@@ -1210,4 +1213,192 @@ func hostCell(p *Project, own map[string]Host) string {
 		return ""
 	}
 	return "repose"
+}
+
+// HostStorageSetOptions carries the flags and optional test hooks for
+// `repose host storage set` (DECISIONS I-3048).
+type HostStorageSetOptions struct {
+	Bucket     string
+	Region     string
+	Endpoint   string
+	Prefix     string
+	DisableSSE bool
+	Getenv     func(string) string
+	ReadLine   func(prompt string) (string, error)
+	ReadSecret func(prompt string) (string, error)
+	Stdin      io.Reader
+}
+
+// HostStorageShowCmd implements `repose host storage` and `repose host storage show`.
+func HostStorageShowCmd(ctx context.Context, e *Env) error {
+	st, err := e.Client.GetHostStorage(ctx)
+	if err != nil {
+		return hostErr(err, "")
+	}
+	if e.JSON {
+		return writeJSONOut(e.Out, st)
+	}
+	if !st.Configured {
+		_, _ = fmt.Fprintln(e.Out, "No off-host snapshot storage configured.")
+		return nil
+	}
+	tw := tabwriter.NewWriter(e.Out, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintf(tw, "bucket\t%s\n", st.Bucket)
+	_, _ = fmt.Fprintf(tw, "region\t%s\n", st.Region)
+	if st.Endpoint != "" {
+		_, _ = fmt.Fprintf(tw, "endpoint\t%s\n", st.Endpoint)
+	}
+	if st.Prefix != "" {
+		_, _ = fmt.Fprintf(tw, "prefix\t%s\n", st.Prefix)
+	}
+	if st.DisableSSE {
+		_, _ = fmt.Fprintln(tw, "sse\tdisabled")
+	}
+	if st.AccessKeyHint != "" {
+		_, _ = fmt.Fprintf(tw, "access key\t%s\n", st.AccessKeyHint)
+	}
+	if st.UpdatedAt != nil {
+		_, _ = fmt.Fprintf(tw, "updated\t%s\n", tableTime(*st.UpdatedAt))
+	}
+	return tw.Flush()
+}
+
+// HostStorageSetCmd implements `repose host storage set` (DECISIONS I-3048).
+// Reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the environment when
+// set, otherwise prompts interactively and hides secret input on a terminal.
+func HostStorageSetCmd(ctx context.Context, e *Env, opts HostStorageSetOptions) error {
+	bucket := strings.TrimSpace(opts.Bucket)
+	region := strings.TrimSpace(opts.Region)
+	endpoint := strings.TrimSpace(opts.Endpoint)
+	prefix := strings.TrimSpace(opts.Prefix)
+	if bucket == "" {
+		return exitf(ExitUsage, "--bucket is required.")
+	}
+	if region == "" {
+		return exitf(ExitUsage, "--region is required.")
+	}
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	accessKeyID := strings.TrimSpace(getenv("AWS_ACCESS_KEY_ID"))
+	secretAccessKey := strings.TrimSpace(getenv("AWS_SECRET_ACCESS_KEY"))
+
+	in := opts.Stdin
+	if in == nil {
+		in = os.Stdin
+	}
+	var br *bufio.Reader
+	readPlainLine := func(prompt string) (string, error) {
+		if opts.ReadLine != nil {
+			return opts.ReadLine(prompt)
+		}
+		if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			_, _ = fmt.Fprint(e.ErrOut, prompt)
+		}
+		if br == nil {
+			br = bufio.NewReader(in)
+		}
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		return strings.TrimSpace(line), nil
+	}
+	readSecretLine := func(prompt string) (string, error) {
+		if opts.ReadSecret != nil {
+			return opts.ReadSecret(prompt)
+		}
+		if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			_, _ = fmt.Fprint(e.ErrOut, prompt)
+			raw, err := term.ReadPassword(int(f.Fd()))
+			_, _ = fmt.Fprintln(e.ErrOut)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(raw)), nil
+		}
+		if br == nil {
+			br = bufio.NewReader(in)
+		}
+		line, err := br.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		return strings.TrimSpace(line), nil
+	}
+
+	if accessKeyID == "" {
+		v, err := readPlainLine("Access key ID: ")
+		if err != nil {
+			return exitf(ExitUsage, "Could not read access key ID: %v", err)
+		}
+		accessKeyID = strings.TrimSpace(v)
+	}
+	if accessKeyID == "" {
+		return exitf(ExitUsage, "Access key ID is required. Set AWS_ACCESS_KEY_ID or enter it at the prompt.")
+	}
+	if secretAccessKey == "" {
+		v, err := readSecretLine("Secret access key: ")
+		if err != nil {
+			return exitf(ExitUsage, "Could not read secret access key: %v", err)
+		}
+		secretAccessKey = strings.TrimSpace(v)
+	}
+	if secretAccessKey == "" {
+		return exitf(ExitUsage, "Secret access key is required. Set AWS_SECRET_ACCESS_KEY or enter it at the prompt.")
+	}
+
+	st, err := e.Client.PutHostStorage(ctx, PutHostStorageRequest{
+		Bucket:          bucket,
+		Region:          region,
+		Endpoint:        endpoint,
+		Prefix:          prefix,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		DisableSSE:      opts.DisableSSE,
+	})
+	if err != nil {
+		return hostErr(err, "")
+	}
+	if e.JSON {
+		return writeJSONOut(e.Out, st)
+	}
+	_, _ = fmt.Fprintf(e.Out, "Configured off-host snapshot storage: %s (%s).\n", st.Bucket, st.Region)
+	return nil
+}
+
+// HostStorageTestCmd implements `repose host storage test` (DECISIONS I-3048).
+func HostStorageTestCmd(ctx context.Context, e *Env) error {
+	res, err := e.Client.TestHostStorage(ctx)
+	if err != nil {
+		return hostErr(err, "")
+	}
+	if e.JSON {
+		return writeJSONOut(e.Out, res)
+	}
+	_, _ = fmt.Fprintln(e.Out, "Off-host snapshot storage check passed.")
+	return nil
+}
+
+// HostStorageRmCmd implements `repose host storage rm` (DECISIONS I-3048).
+func HostStorageRmCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt string) (bool, error)) error {
+	if !yes {
+		if confirm == nil {
+			return exitf(ExitUsage, "Removing off-host snapshot storage needs a confirmation; pass --yes to skip it.")
+		}
+		const prompt = "Remove off-host snapshot storage? New snapshots on your hosts stay on their disks until you configure a bucket again. [y/N] "
+		if err := confirmOr(confirm, prompt, "Nothing removed."); err != nil {
+			return err
+		}
+	}
+	res, err := e.Client.DeleteHostStorage(ctx)
+	if err != nil {
+		return hostErr(err, "")
+	}
+	if e.JSON {
+		return writeJSONOut(e.Out, res)
+	}
+	_, _ = fmt.Fprintln(e.Out, "Removed off-host snapshot storage.")
+	return nil
 }

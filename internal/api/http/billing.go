@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
+	"time"
 
+	"github.com/heracraft/repose/internal/api/ratelimit"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/obs"
@@ -282,12 +285,35 @@ func (s *Server) billingInvoices(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// BillingWebhookRate caps unauthenticated POST /v1/billing/webhook requests
+// per client IP per minute so invalid-signature floods hit 429 cleanly.
+const BillingWebhookRate = 120
+
+// limitedWebhookIP wraps a public handler with a per-IP token bucket and
+// periodically sweeps idle buckets so memory stays bounded.
+func (s *Server) limitedWebhookIP(perMinute int, h handler) handler {
+	lim := ratelimit.New(perMinute)
+	var lastSweep atomic.Int64
+	lastSweep.Store(time.Now().Unix())
+	return func(w http.ResponseWriter, r *http.Request) error {
+		now := time.Now().Unix()
+		if prev := lastSweep.Load(); now-prev >= 600 && lastSweep.CompareAndSwap(prev, now) {
+			lim.Sweep(10 * time.Minute)
+		}
+		if err := s.allowPublicIP(w, r, lim); err != nil {
+			return err
+		}
+		return h(w, r)
+	}
+}
+
 // POST /v1/billing/webhook. Polar authenticates itself with the
 // Standard Webhooks headers (webhook-id, webhook-timestamp,
 // webhook-signature), so the route carries no bearer token and is
-// registered outside the authenticated set. The body is read with a cap
-// and never logged: it carries the customer's details, and a delivery
-// that fails verification is logged with the event type only.
+// registered outside the authenticated set behind a per-IP rate limit.
+// The body is read with a cap and never parsed or logged before signature
+// verification succeeds; metrics and logs bucket event types through an
+// explicit allowlist.
 const webhookMaxBytes = 1 << 20
 
 func (s *Server) billingWebhook(w http.ResponseWriter, r *http.Request) error {
@@ -299,10 +325,7 @@ func (s *Server) billingWebhook(w http.ResponseWriter, r *http.Request) error {
 		return errf("invalid", "could not read the webhook body")
 	}
 	kind, err := s.d.Webhooks.Handle(r.Context(), body, billing.HeadersFrom(r.Header))
-	label := kind
-	if label == "" {
-		label = "none"
-	}
+	label := billing.WebhookMetricKind(kind)
 	switch {
 	case errors.Is(err, billing.ErrDuplicate):
 		// Already applied; answering 200 stops Polar retrying.

@@ -256,7 +256,9 @@
 									: 'paused',
 				icon: !isFrozen && !isPaused && !isStopped && m.state === 'running' ? 'cpu' : undefined,
 				searchOnly: isStopped,
-				run: () => workspaceStore.selectMachine(m.slug)
+				// From a thread you have not sent, the machine changes and the thread stays with its words.
+				run: () =>
+					workspaceStore.selectMachine(m.slug, { preserveDraft: workspaceStore.draftNewThread })
 			});
 
 			if (m.resting || m.state === 'stopped') {
@@ -386,7 +388,7 @@
 				icon: 'square-pen',
 				run: () => workspaceStore.startDraftThread()
 			},
-			...(workspaceStore.goalsSupportedOn(activeSlug)
+			...(workspaceStore.goalsSupported || workspaceStore.goalsSupportedOn(activeSlug)
 				? [
 						{
 							id: 'act:new-goal',

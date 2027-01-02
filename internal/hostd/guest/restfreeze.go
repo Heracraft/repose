@@ -1512,7 +1512,7 @@ func (m *Manager) freezeCmd(ctx context.Context, commandID string, c *hostdv1.Fr
 	if m.commandInFlight(id, commandID) {
 		return refuse(whyCommandInFlight)
 	}
-	if m.onArriving(id) {
+	if m.onArriving(id) || m.onNBD(id) {
 		return refuse(whyImageArriving)
 	}
 	if m.fcfg().RecordDir != "" {

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/api/waitlist"
@@ -365,8 +367,8 @@ func TestBillingRoutes(t *testing.T) {
 	if r.status != 400 || errCode(r) != "invalid" {
 		t.Fatalf("bad signature: %d %s", r.status, r.raw)
 	}
-	if !strings.Contains(e.logs.String(), `"kind":"subscription.created"`) && !strings.Contains(e.logs.String(), "kind=subscription.created") {
-		t.Error("the rejection did not log the event type")
+	if !strings.Contains(e.logs.String(), `"result":"bad_signature"`) {
+		t.Error("the rejection was not logged")
 	}
 	if strings.Contains(e.logs.String(), customer) {
 		t.Error("the webhook body reached the log")
@@ -623,5 +625,155 @@ func TestBillingSwitchOwnAndHosted(t *testing.T) {
 	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "own"})
 	if r.status != 200 || r.body["billing_interval"] != "year" || r.body["scheduled_plan"] != "own" || r.body["scheduled_interval"] != "month" {
 		t.Fatalf("solo annual->own: %d %s", r.status, r.raw)
+	}
+}
+
+// TestBillingWebhookHardening verifies that unverified payloads never expose
+// attacker-controlled event.type into metrics or logs, unknown signed event
+// types bucket into "unknown", and burst floods hit 429 per client IP.
+func TestBillingWebhookHardening(t *testing.T) {
+	f := newFakePolar(t)
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		cfg := f.cfg
+		d.Webhooks = billing.NewWebhooks(d.Pool, cfg, d.Metrics, d.Log)
+	})
+
+	// 1. Invalid signature with attacker-controlled type: never logged or labeled.
+	const attackerKind = "attacker_cardinality_bomb_99999"
+	badBody := []byte(`{"type":"` + attackerKind + `","data":{"secret":"nope"}}`)
+	beforeBad := testutil.ToFloat64(e.h.Metrics.BillingWebhookTotal.WithLabelValues("unknown", "bad_signature"))
+	r := e.doRaw(t, "POST", "/billing/webhook", badBody, map[string]string{
+		"X-Forwarded-For":   "198.51.100.10",
+		"webhook-id":        "msg_bad_1",
+		"webhook-timestamp": fmt.Sprintf("%d", time.Now().Unix()),
+		"webhook-signature": "v1,AAAA",
+	})
+	if r.status != 400 || errCode(r) != "invalid" {
+		t.Fatalf("bad sig: %d %s", r.status, r.raw)
+	}
+	if got := testutil.ToFloat64(e.h.Metrics.BillingWebhookTotal.WithLabelValues("unknown", "bad_signature")); got != beforeBad+1 {
+		t.Fatalf("bad_signature counter on unknown = %v, want %v", got, beforeBad+1)
+	}
+	if strings.Contains(e.logs.String(), attackerKind) {
+		t.Fatalf("unverified event.type leaked into logs: %s", e.logs.String())
+	}
+
+	// 2. Validly signed unknown event type buckets into "unknown" in metrics & logs.
+	const unknownKind = "benefit.created"
+	beforeUnknownOK := testutil.ToFloat64(e.h.Metrics.BillingWebhookTotal.WithLabelValues("unknown", "ok"))
+	evID, evBody := f.event(unknownKind, map[string]any{"id": "ben_1"})
+	hdrs := f.sign(evID, evBody)
+	hdrs["X-Forwarded-For"] = "198.51.100.11"
+	r = e.doRaw(t, "POST", "/billing/webhook", evBody, hdrs)
+	if r.status != 200 || r.body["received"] != true {
+		t.Fatalf("unknown signed event: %d %s", r.status, r.raw)
+	}
+	if got := testutil.ToFloat64(e.h.Metrics.BillingWebhookTotal.WithLabelValues("unknown", "ok")); got != beforeUnknownOK+1 {
+		t.Fatalf("unknown ok counter = %v, want %v", got, beforeUnknownOK+1)
+	}
+	if strings.Contains(e.logs.String(), unknownKind) {
+		t.Fatalf("unknown event type leaked into logs: %s", e.logs.String())
+	}
+	// Verify neither attackerKind nor unknownKind created a Prometheus series.
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(e.h.Metrics.BillingWebhookTotal)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, fam := range families {
+		for _, m := range fam.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "kind" && (lp.GetValue() == attackerKind || lp.GetValue() == unknownKind) {
+					t.Fatalf("unexpected Prometheus kind label %q", lp.GetValue())
+				}
+			}
+		}
+	}
+
+	// 3. Burst flood from one client IP hits 429 cleanly while another IP passes.
+	floodHdrs := map[string]string{
+		"X-Forwarded-For":   "198.51.100.42",
+		"webhook-id":        "msg_flood",
+		"webhook-timestamp": fmt.Sprintf("%d", time.Now().Unix()),
+		"webhook-signature": "v1,AAAA",
+	}
+	for i := 0; i < httpapi.BillingWebhookRate; i++ {
+		if r := e.doRaw(t, "POST", "/billing/webhook", badBody, floodHdrs); r.status != 400 {
+			t.Fatalf("request %d before cap: got %d, want 400", i+1, r.status)
+		}
+	}
+	r = e.doRaw(t, "POST", "/billing/webhook", badBody, floodHdrs)
+	if r.status != http.StatusTooManyRequests || errCode(r) != "rate_limited" {
+		t.Fatalf("request over cap: got %d %s, want 429 rate_limited", r.status, r.raw)
+	}
+	otherIPHdrs := map[string]string{
+		"X-Forwarded-For":   "198.51.100.43",
+		"webhook-id":        "msg_other_ip",
+		"webhook-timestamp": fmt.Sprintf("%d", time.Now().Unix()),
+		"webhook-signature": "v1,AAAA",
+	}
+	if r := e.doRaw(t, "POST", "/billing/webhook", badBody, otherIPHdrs); r.status != 400 {
+		t.Fatalf("different IP should not be rate limited: got %d %s", r.status, r.raw)
+	}
+}
+
+// TestBillingPolarErrorsNeverLogBuyerEmail verifies that Polar 4xx/5xx error
+// details echoing the buyer's email never reach API logs across portal, plan,
+// cancel, resume, and invoice routes.
+func TestBillingPolarErrorsNeverLogBuyerEmail(t *testing.T) {
+	f := newFakePolar(t)
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		cfg := f.cfg
+		p := billing.NewPolar(cfg, d.Log)
+		p.Tries = 1
+		seats := &billing.SubscriptionSeats{Pool: d.Pool, Total: 30}
+		overage := billing.NewOverage(d.Pool, p, cfg, d.Engine, d.Metrics, d.Log)
+		d.Billing = billing.NewService(d.Pool, p, cfg, seats, overage, d.Log)
+		d.Webhooks = billing.NewWebhooks(d.Pool, cfg, d.Metrics, d.Log)
+		d.Gate = billing.NewGate(d.Pool, cfg, d.Metrics, d.Log)
+	})
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-pii", "pii-dev")
+	e.subscribe(t, "sub-pii", "")
+	var uid string
+	if err := e.h.Pool.QueryRow(ctx, "select id from users where logto_sub = 'sub-pii'").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	subID := f.addSubscription(uid, "cus_pii", "prod_solo_test", "active")
+	evID, body := f.event("subscription.active", f.subData(subID, uid, "cus_pii", "prod_solo_test", "active"))
+	if r := e.doRaw(t, "POST", "/billing/webhook", body, f.sign(evID, body)); r.status != 200 {
+		t.Fatalf("seed webhook: %d %s", r.status, r.raw)
+	}
+
+	const leakedEmail = "pii-dev@example.com"
+	f.mu.Lock()
+	f.failAllStatus = 400
+	f.failDetail = "Polar refused request for buyer " + leakedEmail
+	f.mu.Unlock()
+
+	for _, call := range []struct {
+		method, path string
+		body         map[string]any
+	}{
+		{"POST", "/billing/plan", map[string]any{"plan": "plus"}},
+		{"POST", "/billing/cancel", nil},
+		{"POST", "/billing/portal", nil},
+		{"GET", "/billing/invoices", nil},
+	} {
+		r := e.do(t, tok, call.method, call.path, call.body)
+		if r.status != 500 {
+			t.Fatalf("%s %s: got %d %s, want 500", call.method, call.path, r.status, r.raw)
+		}
+	}
+	// Mark cancel_at so /billing/resume reaches Polar too.
+	if _, err := e.h.Pool.Exec(ctx, "update subscriptions set cancel_at = now() + interval '1 day' where id = $1", subID); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/billing/resume", nil); r.status != 500 {
+		t.Fatalf("POST /billing/resume: got %d %s, want 500", r.status, r.raw)
+	}
+	if logs := e.logs.String(); strings.Contains(logs, leakedEmail) {
+		t.Fatalf("billing logs leaked buyer email from PolarError.Detail: %s", logs)
 	}
 }

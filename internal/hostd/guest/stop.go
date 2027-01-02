@@ -47,6 +47,9 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 	// uploads: the stop waits for the longer of the two, not their sum,
 	// and the guest's hours end at the freeze instead of after the upload
 	// (DECISIONS I-404). A freeze that fails stops nothing, as before.
+	if _, _, err := m.snapshotTargets(c.UseRemoteStore); err != nil {
+		return nil, err
+	}
 	start := m.d.Now()
 	t, err := m.takeSnapshot(ctx, g, "stop")
 	if err != nil {
@@ -59,7 +62,7 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 	gSnap := *g
 	up := make(chan upload, 1)
 	go func() {
-		sr, err := m.uploadSnapshot(ctx, &gSnap, t)
+		sr, err := m.uploadSnapshot(ctx, &gSnap, t, c.PrevBlobPath, c.UseRemoteStore)
 		up <- upload{sr, err}
 	}()
 	cut, stopErr := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave)
@@ -75,7 +78,7 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		// The guest is down now: snapshot the stopped volume instead, the
 		// path a stop takes when guestd cannot freeze (I-158).
 		m.log(g).Warn("snapshot during stop failed; snapshotting the stopped volume", "event", "snapshot_fail", "code", u.err.Code)
-		u.sr, u.err = m.snapshotGuest(ctx, g, "stop")
+		u.sr, u.err = m.snapshotGuest(ctx, g, "stop", c.PrevBlobPath, c.UseRemoteStore)
 	}
 	if stopErr != nil {
 		return nil, stopErr
@@ -92,6 +95,7 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		return res, nil
 	}
 	res.SnapshotId, res.BlobPath, res.Bytes, res.Sha256, res.BaseVersion = u.sr.SnapshotId, u.sr.BlobPath, u.sr.Bytes, u.sr.Sha256, u.sr.BaseVersion
+	res.Format, res.UploadedBytes, res.LogicalBytes, res.Packs = u.sr.Format, u.sr.UploadedBytes, u.sr.LogicalBytes, u.sr.Packs
 	return res, nil
 }
 
@@ -331,6 +335,16 @@ func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
 		return errf(CodeInternal, "remove guest dir: %v", err)
 	}
 	m.forgetSecrets(g.GuestID)
+	if m.d.Chunked != nil {
+		if err := m.d.Chunked.DeleteIndex(g.ProjectID); err != nil {
+			m.log(g).Warn("removing snapshot index cache", "event", "guest_destroy", "err", err.Error())
+		}
+	}
+	if m.d.RemoteChunked != nil && m.d.RemoteChunked != m.d.Chunked {
+		if err := m.d.RemoteChunked.DeleteIndex(g.ProjectID); err != nil {
+			m.log(g).Warn("removing remote snapshot index cache", "event", "guest_destroy", "err", err.Error())
+		}
+	}
 	m.curMu.Lock()
 	delete(m.last, g.GuestID)
 	m.curMu.Unlock()

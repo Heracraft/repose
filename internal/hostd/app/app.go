@@ -32,6 +32,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/guest"
 	"github.com/heracraft/repose/internal/hostd/hostfiles"
 	"github.com/heracraft/repose/internal/hostd/hostinfo"
+	"github.com/heracraft/repose/internal/hostd/localedge"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/metrics"
 	"github.com/heracraft/repose/internal/hostd/mount"
@@ -157,6 +158,12 @@ type Options struct {
 	// and its vCPUs (I-1640) whatever class the api sends, free page reporting
 	// is on, and guests.slice holds all but the owned reserve (I-1628).
 	OwnedHost bool
+	// LocalEdgePort is the TCP port bound on private LAN/VPN interfaces of
+	// owned hosts for direct SSH (0 disables; DECISIONS I-3041).
+	LocalEdgePort int
+	// LocalEdgeOfflineGrace bounds how long localedge keeps accepting unexpired
+	// certs while api is unreachable before failing closed (DECISIONS I-3041).
+	LocalEdgeOfflineGrace time.Duration
 	// UpdateStateDir is repose-hostd-update's state directory on an owned
 	// host (DECISIONS I-2063, I-2066); "" is the platform's: the Linux
 	// updater's /var/lib/repose/hostd-update, a Mac's <install>/update
@@ -360,8 +367,9 @@ type rotatingDialer struct {
 
 // lateHost lets the stream be built before the Manager.
 type lateHost struct {
-	m *guest.Manager
-	o Options
+	m  *guest.Manager
+	o  Options
+	le *localedge.Server
 }
 
 func (l *lateHost) Hello() *hello {
@@ -369,10 +377,25 @@ func (l *lateHost) Hello() *hello {
 	if enrichHello != nil {
 		enrichHello(h, l.o)
 	}
+	if l.le != nil {
+		// Reconcile interfaces immediately on reconnect (e.g. wake from sleep or
+		// network switch) so Hello carries current LAN/VPN addresses without
+		// waiting for the 60 s background ticker.
+		l.le.ReconcileNow()
+		h.Features = append(h.Features, guest.FeatureLocalEdge)
+		h.LocalAddrs = l.le.LocalAddrs()
+		h.LocalEdgeSshPub = l.le.HostSSHPubKey()
+	}
 	return h
 }
-func (l *lateHost) Heartbeat() *heartbeat { return l.m.Heartbeat() }
-func (l *lateHost) Dispatch(c *command)   { l.m.Dispatch(c) }
+func (l *lateHost) Heartbeat() *heartbeat {
+	hb := l.m.Heartbeat()
+	if l.le != nil {
+		hb.LocalAddrs = l.le.LocalAddrs()
+	}
+	return hb
+}
+func (l *lateHost) Dispatch(c *command) { l.m.Dispatch(c) }
 
 // wholeImageFile is there when the host's owner wants no machine to start on
 // part of its image (DECISIONS I-2678).
@@ -434,6 +457,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	m := newMetrics(o)
 	var images *baseimg.Cache
 	parts := &basedisk.Host{Units: systemd.NewReal(r)}
+	if plat.units != nil {
+		parts.Units = plat.units(r)
+	}
 	if o.ImagesDir != "" {
 		if err := os.MkdirAll(o.ImagesDir, 0o755); err != nil {
 			return fmt.Errorf("images dir: %w", err)
@@ -463,7 +489,40 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	d := &Daemon{o: o, log: log, st: st, metrics: m, id: id, start: time.Now()}
 	d.dialer = &rotatingDialer{inner: stream.GRPCDialer{Addr: o.APIAddr, TLS: id.TLSConfig(roots, o.APIServerName), NetDial: o.APIDial}}
 	lh := &lateHost{o: o}
+	var le *localedge.Server
+	if o.OwnedHost && o.LocalEdgePort > 0 {
+		var lerr error
+		le, lerr = localedge.New(localedge.Options{
+			HostID:       id.Host.HostID,
+			StateDir:     o.StateDir,
+			Port:         o.LocalEdgePort,
+			OfflineGrace: o.LocalEdgeOfflineGrace,
+			Log:          log,
+			ReportSession: func(projectID string, certSerial uint64, sessionID string, opened bool) {
+				d.strm.Event(&hostdv1.Event{
+					EventId: uuid.NewString(),
+					Ts:      time.Now().Unix(),
+					Ev: &hostdv1.Event_LocalSession{
+						LocalSession: &hostdv1.LocalSession{
+							ProjectId:  projectID,
+							CertSerial: certSerial,
+							SessionId:  sessionID,
+							Opened:     opened,
+						},
+					},
+				})
+			},
+		})
+		if lerr != nil {
+			return fmt.Errorf("localedge: %w", lerr)
+		}
+		lh.le = le
+	}
 	scfg := stream.Config{}
+	if le != nil {
+		scfg.OnPermissionDenied = func() { le.Disable("host_revoked") }
+		scfg.OnHeartbeatSent = le.TouchSync
+	}
 	if o.APIDial != nil {
 		// A Mac dials through its own WireGuard, which the edge peers
 		// within 30 s of the registration: until the first session the
@@ -600,6 +659,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 			return err
 		}
 	}
+	if err := wireSnapshotDeps(d, o, &deps); err != nil {
+		return err
+	}
 	if o.ConnectorProxy != "" {
 		fwd, err := d.connectorForward(o, cfg.GuestUser, roots, cfg.Lookup, log)
 		if err != nil {
@@ -612,9 +674,21 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if names != nil {
 		deps.HostDNS = names
 	}
+	if le != nil {
+		cfg.LocalUserCAPub = le.LocalGuestCAPub()
+		deps.SyncLocalEdge = le.ApplySync
+		if dg, ok := deps.Net.(interface {
+			DialGuestSSH(context.Context, string) (net.Conn, error)
+		}); ok {
+			le.SetDialGuest(dg.DialGuestSSH)
+		}
+	}
 	mgr, err := guest.New(cfg, deps)
 	if err != nil {
 		return err
+	}
+	if le != nil {
+		le.SetBackend(mgr)
 	}
 	lh.m = mgr
 	d.mgr = mgr
@@ -660,6 +734,11 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 			f()
 		}()
 		log.Info("started "+name, "event", "start", "part", name)
+	}
+	if le != nil {
+		// Bind listeners before Hello goes out so initial local_addrs is populated.
+		le.ReconcileListeners(ctx)
+		run("local-edge", func() { le.Run(ctx) })
 	}
 	run("stream", func() { d.strm.Run(ctx) })
 	run("samples", func() { d.samplesLoop(ctx) })

@@ -26,12 +26,14 @@ import (
 	"github.com/heracraft/repose/internal/hostd/baseimg"
 	"github.com/heracraft/repose/internal/hostd/control"
 	"github.com/heracraft/repose/internal/hostd/guest"
+	"github.com/heracraft/repose/internal/hostd/localedge"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/register"
 	"github.com/heracraft/repose/internal/hostd/selftest"
 	"github.com/heracraft/repose/internal/hostd/shell"
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/hostd/storeview"
+	"github.com/heracraft/repose/internal/localaddr"
 )
 
 var version = "dev" // set by -ldflags at release
@@ -126,6 +128,8 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.BoolVar(&o.OwnedGuestTHP, "owned-guest-thp", true, "with --owned-host, keep 2 MiB pages for guest RAM (I-1574); false boots it as 4 KiB pages that can be swapped to zram, unusably slow on the Mac appliance and not measured on x86 (DECISIONS I-1650)")
 	fs.UintVar(&o.OwnedMaxVCPUs, "owned-max-vcpus", 0, "with --owned-host, the most vCPUs the running guests may hold together; 0 is no bound, and free memory decides how many run (DECISIONS I-2821)")
 	fs.UintVar(&o.OwnedVCPUs, "owned-vcpus", 0, "with --owned-host, the vCPUs every guest boots with; 0 is the rule: under a hypervisor one per physical core, from two to four; every vCPU on bare metal; more than the host has is taken as the host's (DECISIONS I-2821)")
+	fs.IntVar(&o.LocalEdgePort, "local-edge-port", localaddr.DefaultPort, "with --owned-host, TCP port to bind on private LAN/VPN interfaces for direct SSH (0 disables; DECISIONS I-3041)")
+	fs.DurationVar(&o.LocalEdgeOfflineGrace, "local-edge-offline-grace", localedge.DefaultOfflineGrace, "with --owned-host, how long direct LAN/VPN SSH keeps accepting unexpired certs while api is unreachable before failing closed (DECISIONS I-3041)")
 	fs.BoolVar(&o.Park.FreePageReporting, "free-page-reporting", false, "start guests with a balloon that returns freed pages to the host")
 	fs.BoolVar(&o.Park.ScheduledEvents, "scheduled-events", false, "park guests on Azure Scheduled Events reboot notices and approve them")
 	fs.StringVar(&o.Park.VMName, "vm-name", "", "this VM's name in Scheduled Events (default: hostname)")

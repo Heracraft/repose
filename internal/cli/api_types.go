@@ -168,6 +168,9 @@ type Project struct {
 	// set only for a host of the account's own (I-1392); a host repose
 	// runs has host_id alone. Absent from an older api.
 	HostName string `json:"host_name,omitempty"`
+	// LocalAddrs are private LAN/VPN ip:port endpoints of the project's
+	// owned host (DECISIONS I-3041); absent for fleet hosts and older apis.
+	LocalAddrs []string `json:"local_addrs,omitempty"`
 	// Placement is what the project asked for (I-1366): `own`, a host
 	// the account owns when it owns one, or `hosted`, repose's servers.
 	// Absent from an older api, which the CLI reads as own.
@@ -430,8 +433,9 @@ func (e *OpError) UnmarshalJSON(b []byte) error {
 func (e OpError) String() string { return e.Message }
 
 type CertResponse struct {
-	Certificate string    `json:"certificate"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	Certificate string              `json:"certificate"`
+	ExpiresAt   time.Time           `json:"expires_at"`
+	LocalHosts  map[string][]string `json:"local_hosts,omitempty"`
 	Gateway     struct {
 		Host      string `json:"host"`
 		Port      int    `json:"port"`

@@ -18,6 +18,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/notify"
+	"github.com/heracraft/repose/internal/msglink"
 )
 
 var updateGolden = flag.Bool("update", false, "rewrite testdata/<kind>.html and .txt from the fixtures")
@@ -34,14 +35,17 @@ var (
 )
 
 // fixtures is one message per kind: every account kind of I-291 with the
-// payload its producer writes (docs/features/notifications.md), and every
-// agent and platform kind with a summary an agent might send.
+// payload its producer writes (docs/features/notifications.md), every
+// user notice, and every agent and platform kind with realistic copy.
 func fixtures() map[string]notify.Message {
 	agent := func(kind, summary string) notify.Message {
 		return notify.Message{Kind: kind, Agent: "claude", Project: "todo-app", Summary: summary, Email: "u@example.com", Dashboard: dash, ProjectID: fixtureProject, Unsubscribe: unsubTo}
 	}
 	platform := func(kind, summary string) notify.Message {
 		return notify.Message{Kind: kind, Project: "todo-app", Summary: summary, Email: "u@example.com", Dashboard: dash, ProjectID: fixtureProject, Unsubscribe: unsubTo}
+	}
+	notice := func(kind, summary string) notify.Message {
+		return notify.Message{Kind: kind, Summary: summary, Email: "u@example.com", Dashboard: dash, Unsubscribe: unsubTo}
 	}
 	account := func(kind string, payload any) notify.Message {
 		s := ""
@@ -57,27 +61,58 @@ func fixtures() map[string]notify.Message {
 		"https://api.repose.run/v1/questions/reply?token=ccc.ddd&via=email",
 	}, Expires: fixtureExpires}
 	q.Window, q.At = "main", fixtureExpires.Add(-30*time.Minute)
+
 	free := agent("agent_question", "Which address should the invoices go to?")
 	free.Window, free.At = "main", fixtureExpires.Add(-30*time.Minute)
 	free.Question = &notify.QuestionLinks{ID: fixtureQ, Options: []string{}, Expires: fixtureExpires}
+
+	secretQ := agent("agent_question", "Paste the webhook signing secret from Stripe dashboard > Webhooks.")
+	secretQ.Window, secretQ.At = "main", fixtureExpires.Add(-30*time.Minute)
+	secretQ.Question = &notify.QuestionLinks{ID: fixtureQ, Secret: "STRIPE_WEBHOOK_SECRET", Expires: fixtureExpires}
+
 	done := agent("agent_done", "Billing export is in place: 14 tests pass, committed on branch export.\nLook at docs/export.md first.")
 	done.Window, done.At = "main", fixtureExpires
+
+	prLink, _ := msglink.Check("https://github.com/acme/todo-app/pull/412", "Review PR #412")
+	doneLink := done
+	doneLink.Link = prLink
+
+	msg := agent("agent_message", "Deploy to staging is green.")
+	msg.Window, msg.At = "main", fixtureExpires
+
 	return map[string]notify.Message{
 		"completed":                   agent("completed", "Added the auth flow, 14 tests green, committed 3f9e2a1."),
 		"error":                       agent("error", "npm test exited 1: 3 failures in auth.test.ts"),
-		"agent_message":               agent("agent_message", "Deploy to staging is green."),
+		"agent_message":               msg,
 		"agent_question":              q,
 		"agent_question_free":         free,
+		"agent_question_secret":       secretQ,
 		"agent_done":                  done,
-		"idle_running":                agent("idle_running", "todo-app (large) has run 24h with no session, no tmux client and no agent working. Stop it with `repose stop todo-app` if you are done."),
+		"agent_done_link":             doneLink,
+		"idle_running":                agent("idle_running", "todo-app (large) has run 24h with no session, no tmux client and no agent working. Stop it in Workspace or with `repose stop todo-app` if you are done."),
+		"temp_expiring":               platform("temp_expiring", "todo-app is temporary: it is destroyed in 1h, with no snapshot kept. `repose keep todo-app` keeps it."),
+		"temp_destroyed":              platform("temp_destroyed", "todo-app was temporary and has been destroyed with no snapshot."),
+		"trigger_failed":              platform("trigger_failed", "The nightly-tests trigger failed (run 01a0c14a): claude exited 1 after 12m."),
+		"grant_extended":              agent("grant_extended", "Auto-extended aws (s3:edit:acme/staging) by 30m until 19:00 UTC."),
 		"base_updated":                platform("base_updated", "Platform base 2026.09.27.1 is running on this machine."),
 		"base_update_failed":          platform("base_update_failed", "Platform base 2026.09.27.1 did not build with your configuration; the machine stays on 2026.09.20.3. See the build log on the dashboard."),
+		"personal_failed":             platform("personal_failed", "Your machine.nix did not apply on todo-app; the previous system stays active."),
+		"boot_failed":                 platform("boot_failed", "The new system did not boot on todo-app; the machine is back on its previous system."),
 		"snapshot_failed":             platform("snapshot_failed", "The nightly snapshot failed: the volume was busy. The next one runs tonight."),
 		"host_moved":                  platform("host_moved", "todo-app was restored onto another server from its snapshot of 2026-09-27 02:00 UTC."),
 		"destroy_failed":              platform("destroy_failed", "The destroy did not finish: the host did not answer. It is retried."),
 		"notifications_paused":        platform("notifications_paused", "30+ events in the last hour; notifications for this project are paused until the top of the hour. See the dashboard."),
 		"billing_stopped":             platform("billing_stopped", "Your payment has been failing for three days, so todo-app was snapshotted and stopped."),
 		"abuse_stopped":               platform("abuse_stopped", "xmrig was running at full CPU on todo-app; the machine was stopped."),
+		"abuse_stopped_trial_cpu":     platform("abuse_stopped", "frozen: sustained unattended CPU above 90% for 30m on your free cloud trial; thaw in Workspace or upgrade to keep running."),
+		"oom_stopped":                 platform("oom_stopped", "stopped: your host mini-1 ran out of memory, so repose stopped todo-app to keep the others running. `repose start todo-app` starts it again."),
+		"wake_failed":                 platform("wake_failed", "todo-app did not wake from its frozen image; its memory is kept for another try."),
+		"machine_crashed":             platform("machine_crashed", "todo-app crashed three times in 10 minutes and stays stopped until you inspect it."),
+		"console_blocked":             platform("console_blocked", "todo-app hangs on its console and needs a restart."),
+		"connector_broken":            notice("connector_broken", "GitHub refused the token for connector github. Reconnect it under Connectors."),
+		"host_disk_high":              notice("host_disk_high", "Your host mini-1 is at 84% disk (420 GB of 500 GB). At 90%, repose stops the machine filling it."),
+		"host_offline":                notice("host_offline", "Your host mini-1 stopped answering 5 minutes ago. Running machines on it are unreachable until it reconnects."),
+		"host_back":                   notice("host_back", "Your host mini-1 is answering again."),
 		"welcome":                     account("welcome", nil),
 		"waitlist_joined":             account("waitlist_joined", map[string]any{"position": 7}),
 		"waitlist_invited":            account("waitlist_invited", map[string]any{"hold_until": "2026-09-30T14:00:00Z"}),
@@ -86,14 +121,17 @@ func fixtures() map[string]notify.Message {
 		"own_trial_ending":            account("own_trial_ending", map[string]any{"plan": "own", "amount_cents": 1000, "ends_at": "2026-12-14T14:00:00Z"}),
 		"own_trial_ended":             account("own_trial_ended", map[string]any{"plan": "own", "amount_cents": 1000, "ends_at": "2026-12-14T14:00:00Z", "stopped": 2}),
 		"pass_granted":                account("pass_granted", map[string]any{"plan": "plus", "days": 14, "ends_at": "2026-12-27T14:00:00Z"}),
-		"pass_ending":                 account("pass_ending", map[string]any{"plan": "plus", "amount_cents": 8900, "ends_at": "2026-12-27T14:00:00Z"}),
-		"pass_ended":                  account("pass_ended", map[string]any{"plan": "plus", "amount_cents": 8900, "ends_at": "2026-12-27T14:00:00Z", "retention_until": "2027-01-26T14:00:00Z", "stopped": 1}),
+		"pass_ending":                 account("pass_ending", map[string]any{"plan": "plus", "amount_cents": 5500, "ends_at": "2026-12-27T14:00:00Z"}),
+		"pass_ending_trial":           account("pass_ending", map[string]any{"plan": "solo", "amount_cents": 2900, "ends_at": "2026-12-27T14:00:00Z", "trial": true}),
+		"pass_ended":                  account("pass_ended", map[string]any{"plan": "plus", "amount_cents": 5500, "ends_at": "2026-12-27T14:00:00Z", "retention_until": "2027-01-26T14:00:00Z", "stopped": 1}),
+		"pass_ended_trial":            account("pass_ended", map[string]any{"plan": "solo", "amount_cents": 2900, "ends_at": "2026-12-27T14:00:00Z", "retention_until": "2027-01-26T14:00:00Z", "stopped": 1, "trial": true}),
 		"egress_stopped_pass":         account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 251.4, "limit_gb": 250, "until": "2026-12-27T14:00:00Z", "pass": true}),
-		"payment_failed":              account("payment_failed", map[string]any{"plan": "pro", "amount_cents": 5900, "portal_url": "https://polar.sh/repose/portal?customer_session_token=polar_cst_abc"}),
+		"egress_stopped_trial":        account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 25.4, "limit_gb": 25, "until": "2026-12-27T14:00:00Z", "pass": true, "trial": true}),
+		"payment_failed":              account("payment_failed", map[string]any{"plan": "pro", "amount_cents": 10900, "portal_url": "https://polar.sh/repose/portal?customer_session_token=polar_cst_abc"}),
 		"subscription_cancelled":      account("subscription_cancelled", map[string]any{"plan": "solo", "ends_at": "2026-10-27T14:00:00Z"}),
 		"subscription_ended":          account("subscription_ended", map[string]any{"plan": "solo", "ended_at": "2026-10-27T14:00:00Z", "retention_until": "2026-11-26T14:00:00Z"}),
 		"plan_changed":                account("plan_changed", map[string]any{"from_plan": "solo", "to_plan": "pro", "effective_at": "2026-09-27T15:04:00Z"}),
-		"egress_stopped":              account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 1002.4, "limit_gb": 250, "until": "2026-10-27T14:00:00Z"}),
+		"egress_stopped":              account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 4002.4, "limit_gb": 1000, "until": "2026-10-27T14:00:00Z"}),
 		"disk_over_plan":              account("disk_over_plan", map[string]any{"plan": "solo", "held_gb": 112.4, "limit_gb": 100}),
 		"machines_restarted":          machinesRestarted(),
 		"test":                        {Kind: notify.TestKind, Summary: "This is a test from repose.", Email: "u@example.com", Dashboard: dash},
@@ -152,6 +190,11 @@ func TestGoldenEmails(t *testing.T) {
 			t.Errorf("account kind %s has no fixture", k)
 		}
 	}
+	for k := range events.UserNoticeKinds {
+		if _, ok := fx[k]; !ok {
+			t.Errorf("user notice kind %s has no fixture", k)
+		}
+	}
 	names := make([]string, 0, len(fx))
 	for k := range fx {
 		names = append(names, k)
@@ -188,8 +231,8 @@ func TestGoldenEmails(t *testing.T) {
 		if strings.Contains(r.Text, "Stop these emails") != !transactional || strings.Contains(r.HTML, "Stop these emails") != !transactional {
 			t.Errorf("%s: unsubscribe line present=%v, transactional=%v", kind, !transactional, transactional)
 		}
-		if !strings.Contains(r.HTML, ">repose</td>") || !strings.Contains(r.HTML, `<a href="`+dash+`"`) || !strings.Contains(r.Text, dash) {
-			t.Errorf("%s: header word or dashboard link missing", kind)
+		if !strings.Contains(r.HTML, ">repose</a>") || !strings.Contains(r.HTML, `<a href="`+dash+`"`) || !strings.Contains(r.HTML, dash+"/workspace") || !strings.Contains(r.Text, dash) {
+			t.Errorf("%s: header word, workspace link or dashboard link missing", kind)
 		}
 		if strings.Contains(r.HTML, "<img") {
 			t.Errorf("%s: an image", kind)

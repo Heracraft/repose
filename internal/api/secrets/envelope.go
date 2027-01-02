@@ -28,6 +28,25 @@ func (s *Store) SealValue(ctx context.Context, tx pgx.Tx, userID, projectID, nam
 	return ciphertext, wrapped, version, nil
 }
 
+// SealValues encrypts multiple named values under a single account data key
+// (bound to projectID and each value's name, DECISIONS I-433) so a row with
+// multiple ciphertext columns and one wrapped_dek column always shares one DEK.
+func (s *Store) SealValues(ctx context.Context, tx pgx.Tx, userID, projectID string, values map[string][]byte) (ciphertexts map[string][]byte, wrapped []byte, version string, err error) {
+	dek, wrapped, version, err := s.userDEK(ctx, tx, userID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	ciphertexts = make(map[string][]byte, len(values))
+	for name, value := range values {
+		ct, err := Seal(dek, projectID, name, value)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		ciphertexts[name] = ct
+	}
+	return ciphertexts, wrapped, version, nil
+}
+
 // OpenValue reverses SealValue for a row that carries its own wrapped key
 // and version.
 func (s *Store) OpenValue(ctx context.Context, wrapped []byte, version, projectID, name string, ciphertext []byte) ([]byte, error) {

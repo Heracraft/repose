@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack, type Snippet } from 'svelte';
+	import { onMount, untrack, type Snippet } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
@@ -45,6 +45,10 @@
 	import ShortcutsDialog from './ShortcutsDialog.svelte';
 	import ContextMenu from './ContextMenu.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
+	import { getDesk, putAttention, putDesk } from '$lib/workspace/api';
+	import { deskSession } from '$lib/workspace/deskSession.svelte';
+	import { DESK_TAB_DRAG_TYPE, deskTabs } from '$lib/workspace/deskTabs.svelte';
+	import Icons from './Icons.svelte';
 
 	let {
 		children,
@@ -206,6 +210,34 @@
 	$effect(() => {
 		if (hasAccount) void billingStore.refresh({ maxAge: 30_000 }).catch(() => {});
 	});
+
+	// Desk tabs: each tab's surroundings, and what the daemon may tell an agent about them.
+	onMount(() =>
+		deskSession.bind({ terminal: terminalPanel, api: { putAttention, getDesk, putDesk } })
+	);
+
+	// A tab dragged off the strip lands on the dock's side to stand beside the centre.
+	let besideOver = $state(false);
+	let besideTarget = $derived.by(() => {
+		const drag = deskTabs.dragging;
+		if (!drag || isMobile) return null;
+		const shown =
+			drag.machine === workspaceStore.activeMachineSlug &&
+			drag.threadId === workspaceStore.activeThreadId &&
+			!workspaceStore.draftNewThread;
+		return shown ? null : drag;
+	});
+	$effect(() => {
+		if (!besideTarget) besideOver = false;
+	});
+
+	function dropBeside(e: DragEvent): void {
+		const target = besideTarget;
+		if (!target || !e.dataTransfer?.types.includes(DESK_TAB_DRAG_TYPE)) return;
+		e.preventDefault();
+		deskTabs.dragging = null;
+		deskSession.openInSplit(target);
+	}
 
 	const trialBanner = $derived.by(() => {
 		if (!workspaceMode.isHosted) return null;
@@ -573,6 +605,28 @@
 				</div>
 			</aside>
 		{/if}
+
+		{#if besideTarget}
+			<div
+				class="ws-beside-drop"
+				class:is-over={besideOver}
+				role="region"
+				aria-label="Open in split"
+				data-testid="desk-beside-drop"
+				ondragenter={() => (besideOver = true)}
+				ondragleave={() => (besideOver = false)}
+				ondragover={(e) => {
+					if (e.dataTransfer?.types.includes(DESK_TAB_DRAG_TYPE)) {
+						e.preventDefault();
+						e.dataTransfer.dropEffect = 'move';
+						besideOver = true;
+					}
+				}}
+				ondrop={dropBeside}
+			>
+				<Icons name="thread-side" size={20} />
+			</div>
+		{/if}
 	</div>
 
 	<!-- The terminal sits under the thread and the dock, the full width of both. -->
@@ -689,6 +743,30 @@
 
 	.ws-workspace-area.is-hidden {
 		display: none;
+	}
+
+	/* Where a dragged tab lands to stand beside the centre: the dock's place, under the header. */
+	.ws-beside-drop {
+		position: absolute;
+		top: calc(var(--ws-header-h, 48px) + 8px);
+		right: 8px;
+		bottom: 8px;
+		z-index: 45;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		width: min(40%, 520px);
+		border: 1px dashed var(--ws-border-strong);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-3);
+		opacity: 0.92;
+	}
+	.ws-beside-drop.is-over {
+		border-style: solid;
+		background: var(--ws-selected-row-bg);
+		color: var(--ws-ink);
+		opacity: 1;
 	}
 
 	.ws-main-col {

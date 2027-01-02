@@ -26,6 +26,12 @@
 		threadHold
 	} from '$lib/workspace/usageLimits';
 	import { alternateFollowUpFor, followUpFor, takesSteer } from '$lib/workspace/followUp';
+	import {
+		applyDeskPointer,
+		deskPointerFor,
+		isWholeMention,
+		type DeskPointer
+	} from '$lib/workspace/deskPointer';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
@@ -651,6 +657,50 @@
 	let mentionIndex = $state(0);
 	let mentionTimer: ReturnType<typeof setTimeout> | null = null;
 	let mentionAbort: AbortController | null = null;
+
+	// "this file" and "this page" point at what stands beside the thread, which its agent cannot
+	// see. The composer offers the shown file (or the previewed address) as a mention; Tab or a
+	// click takes it, Esc turns it down for this draft, and nothing attaches by itself.
+	let pointerDismissed = $state<string | null>(null);
+	let deskPointer = $derived.by((): DeskPointer | null => {
+		if (target || isMobile || !draft) return null;
+		const mode = workspaceStore.inspectorMode;
+		const tab = mode === 'file' ? workspaceStore.activeFileTab : undefined;
+		const preview = mode === 'preview' ? workspaceStore.previewTarget : undefined;
+		const found = deskPointerFor(
+			draft,
+			{
+				file:
+					tab && tab.path && tab.machine === machineSlug
+						? { path: tab.path, worktree: tab.worktree }
+						: null,
+				page: preview?.kind === 'port' ? { port: preview.port, path: preview.path } : null
+			},
+			{ root: currentWorktree?.path || activeThread?.worktree || undefined }
+		);
+		return found && found.label !== pointerDismissed ? found : null;
+	});
+	$effect(() => {
+		void workspaceStore.activeThreadId;
+		if (draft.trim() === '') pointerDismissed = null;
+	});
+
+	function acceptDeskPointer(): void {
+		const pointer = deskPointer;
+		if (!pointer) return;
+		const caret = textareaEl?.selectionStart ?? draft.length;
+		const next = applyDeskPointer(draft, caret, pointer);
+		setDraft(next.draft);
+		if (pointer.mention && !mentionedFiles.includes(pointer.mention)) {
+			mentionedFiles = [...mentionedFiles, pointer.mention];
+		}
+		caretPos = next.caret;
+		requestAnimationFrame(() => {
+			if (!textareaEl) return;
+			textareaEl.focus();
+			textareaEl.setSelectionRange(next.caret, next.caret);
+		});
+	}
 
 	// Slash command autocomplete state
 	let slashIndex = $state(0);
@@ -1995,6 +2045,10 @@
 			skillDismissedDraft !== draft
 	);
 
+	let deskPointerShown = $derived(
+		Boolean(deskPointer) && !mentionActive && !slashOpen && !skillOpen && !openMenu
+	);
+
 	let referencedSkills = $derived(extractActiveDollarSkills(draft, availableSkills));
 
 	let armedAside = $derived(getArmedAsideDraft(draft));
@@ -2600,8 +2654,14 @@
 			mentionStart = -1;
 			return;
 		}
-		openMenu = null;
 		const query = match[2] ?? '';
+		// A mention that is already whole, with a full stop after it, asks the list nothing.
+		if (isWholeMention(query, mentionedFiles)) {
+			mentionActive = false;
+			mentionStart = -1;
+			return;
+		}
+		openMenu = null;
 		mentionStart = pos - query.length - 1;
 		mentionQuery = query;
 		mentionActive = true;
@@ -2954,6 +3014,20 @@
 				e.preventDefault();
 				const sk = skillMatches[skillIndex];
 				if (sk) insertDollarSkill(sk);
+				return;
+			}
+		}
+
+		if (deskPointerShown && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+			if (e.key === 'Tab') {
+				e.preventDefault();
+				acceptDeskPointer();
+				return;
+			}
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				pointerDismissed = deskPointer?.label ?? null;
 				return;
 			}
 		}
@@ -3519,6 +3593,22 @@
 				{/each}
 			</div>
 		</div>
+	{:else if deskPointerShown && deskPointer}
+		<!-- "this file" or "this page" in the draft: what stands beside the thread, as a mention. -->
+		<button
+			type="button"
+			class="composer-point ws-interactive"
+			aria-label={deskPointer.kind === 'file'
+				? `Mention ${deskPointer.mention}`
+				: `Add ${deskPointer.label}`}
+			data-testid="composer-desk-pointer"
+			data-kind={deskPointer.kind}
+			onpointerdown={(e) => e.preventDefault()}
+			onclick={acceptDeskPointer}
+		>
+			<span class="composer-point-what ws-mono">{deskPointer.label}</span>
+			<kbd class="ws-kbd composer-point-key">Tab</kbd>
+		</button>
 	{/if}
 
 	{#if referencedSkills.length > 0}
@@ -4995,6 +5085,49 @@
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-xs);
 		line-height: 14px;
+	}
+
+	/* A mention the draft's own words ask for ("this file"), where the file list would open. */
+	.composer-point {
+		position: absolute;
+		bottom: calc(100% + 6px);
+		left: 0;
+		z-index: 45;
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		max-width: 100%;
+		height: 28px;
+		box-sizing: border-box;
+		padding: 0 5px 0 9px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-pop-bg);
+		box-shadow: var(--ws-pop-shadow);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		line-height: 18px;
+		cursor: pointer;
+	}
+	.composer-point:focus-visible {
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.composer-point:hover {
+			border-color: var(--ws-border-strong);
+		}
+	}
+	.composer-point-what {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-weight: 500;
+	}
+	.composer-point-key {
+		flex: none;
 	}
 
 	.composer-skills-strip {

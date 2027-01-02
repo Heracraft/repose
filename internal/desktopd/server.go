@@ -18,16 +18,17 @@ import (
 
 // Config configures a desktopd Server instance.
 type Config struct {
-	Mode         string // "auto" | "cloud" | "local" | "demo"
-	SocketPath   string // Unix socket path; "" disables Unix socket
-	ListenAddr   string // Loopback TCP address, default "127.0.0.1:0"
-	WorkspaceURL string // Upstream repose-workspace URL for local mode
-	LocalDir     string // Repo root for embedded local mode
-	APIURL       string // Control-plane API URL override
-	ArchivePath  string // Optional override for local thread archive bbolt path (default DefaultArchivePath())
-	Version      string
-	Token        string // Optional override for tests; empty generates 32-byte random hex
-	Logger       *slog.Logger
+	Mode           string   // "auto" | "cloud" | "local" | "demo"
+	SocketPath     string   // Unix socket path; "" disables Unix socket
+	ListenAddr     string   // Loopback TCP address, default "127.0.0.1:0"
+	WorkspaceURL   string   // Upstream repose-workspace URL for local mode
+	LocalDir       string   // Repo root for embedded local mode
+	APIURL         string   // Control-plane API URL override
+	ArchivePath    string   // Optional override for local thread archive bbolt path (default DefaultArchivePath())
+	AllowedOrigins []string // Optional extra loopback dev renderer origins allowed alongside repose-app://desktop
+	Version        string
+	Token          string // Optional override for tests; empty generates 32-byte random hex
+	Logger         *slog.Logger
 }
 
 type backend interface {
@@ -171,7 +172,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 	s.mux = mux
-	s.handler = authMiddleware(token, mux)
+	s.handler = authMiddleware(token, cfg.AllowedOrigins, mux)
 	return s, nil
 }
 

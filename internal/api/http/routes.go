@@ -64,6 +64,10 @@ func (s *Server) registerUserRoutes() {
 	// are the operator's and are on none of these.
 	s.route(m, "GET /v1/hosts", a(s.listHosts))
 	s.route(m, "POST /v1/hosts", a(s.createHost))
+	s.route(m, "GET /v1/hosts/storage", a(s.getHostStorage))
+	s.route(m, "PUT /v1/hosts/storage", a(s.putHostStorage))
+	s.route(m, "POST /v1/hosts/storage/test", a(s.testHostStorage))
+	s.route(m, "DELETE /v1/hosts/storage", a(s.deleteHostStorage))
 	s.route(m, "DELETE /v1/hosts/{id}", a(s.deleteHost))
 	s.route(m, "POST /v1/hosts/{id}/restart", a(s.restartHost))
 	s.route(m, "GET /v1/hosts/{id}/ops/{op_id}", a(s.getHostOp))
@@ -195,8 +199,8 @@ func (s *Server) registerUserRoutes() {
 	// (DECISIONS I-2676).
 	s.route(m, "GET /v1/public/base", s.publicBase)
 	// Polar authenticates itself with the Standard Webhooks headers, so the
-	// webhook carries no bearer token.
-	s.route(m, "POST /v1/billing/webhook", s.billingWebhook)
+	// webhook carries no bearer token; cap per client IP to shed floods.
+	s.route(m, "POST /v1/billing/webhook", s.limitedWebhookIP(BillingWebhookRate, s.billingWebhook))
 }
 
 // registerInternalRoutes lists the gateway routes; the listener's mTLS

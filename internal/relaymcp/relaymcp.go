@@ -211,7 +211,7 @@ func (s *Server) handle(m msg) {
 	}
 }
 
-// Tools are the four relay tools' definitions (DECISIONS I-1786, I-2645).
+// Tools are the five relay tools' definitions (DECISIONS I-1786, I-2645, I-3050).
 func Tools() []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
@@ -253,7 +253,9 @@ func Tools() []map[string]any {
 		{
 			"name": ToolDelegate,
 			"description": "Delegate a task to an isolated Workspace subagent (default) or start a top-level sidebar thread (top_level=true). " +
-				"Subagents stay tucked under your thread, keep running if your turn is steered or interrupted, bubble approvals to your thread, and wake you once on completion by default (notify=true). " +
+				"Subagents stay tucked under your thread, keep running if your turn is steered or interrupted, and wake you once on completion by default (notify=true). " +
+				"Omit access_mode (inherits your mode) for subagents that need to run commands or edit files; use access_mode='plan' for read-only exploration/review (read-only; mutating calls auto-deny without prompting). " +
+				"Only use access_mode='supervised' if you intend to approve or deny each tool call yourself via manage_subagent (in full mode, subagent tool approvals route to you instead of the user). " +
 				"Use effort='low' for exploration/review to save tokens. End your turn after delegating instead of polling agent_wait. Cannot exceed your access_mode.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
 				"prompt":       str("task brief, up to 16 KB (required for subagents; optional when top_level=true for an idle thread)"),
@@ -266,10 +268,21 @@ func Tools() []map[string]any {
 				"new_worktree": boolean("create an isolated sibling git worktree first"),
 				"branch":       str("branch name when new_worktree=true"),
 				"base_branch":  str("base branch when new_worktree=true (defaults to HEAD)"),
-				"access_mode":  str("plan, supervised, or full (defaults to caller; cannot exceed caller)"),
+				"access_mode":  str("plan, supervised, or full (omit to inherit caller for workers; plan for read-only; supervised only when you intend to gate tool calls yourself; cannot exceed caller)"),
 				"top_level":    boolean("default false (child subagent hidden from top-level sidebar); set true for a standalone sidebar thread"),
 				"notify":       boolean("default true for subagents with a prompt, false for top_level threads; wakes caller once when first turn ends"),
 				"request_id":   str("idempotency key; retrying with same key returns same thread"),
+			}},
+		},
+		{
+			"name": ToolManageSubagent,
+			"description": "Control a delegated subagent you spawned: switch its access_mode mid-turn (cannot exceed your live access_mode), stop it mid-turn, approve or deny a pending tool_exec prompt (requires you to be in full mode; user questions, connector grants, and secrets always go to the user), or clear a finished idle subagent.",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"target", "action"}, "properties": map[string]any{
+				"target":      str("subagent thread_id, peer id, short id, or name"),
+				"action":      str("set_mode, stop, approve, deny, or clear"),
+				"access_mode": str("plan, supervised, or full (required when action=set_mode; cannot exceed your live access_mode)"),
+				"approval_id": str("optional pending tool_exec approval id for approve/deny (auto-selected when the subagent has exactly one pending tool approval)"),
+				"scope":       str("optional for approve: once (default) or session"),
 			}},
 		},
 	}
@@ -339,8 +352,10 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		return res
 	case ToolDelegate:
 		return nameUnknown(p.Name, p.Arguments, s.forward(ctx, http.MethodPost, "/relay/delegate", p.Arguments, 45*time.Second))
+	case ToolManageSubagent:
+		return nameUnknown(p.Name, p.Arguments, s.forward(ctx, http.MethodPost, "/relay/subagent/manage", p.Arguments, 20*time.Second))
 	}
-	return toolText(fmt.Sprintf("no tool %s; the tools are %s, %s, %s and %s", p.Name, ToolList, ToolSend, ToolWait, ToolDelegate), true)
+	return toolText(fmt.Sprintf("no tool %s; the tools are %s, %s, %s, %s and %s", p.Name, ToolList, ToolSend, ToolWait, ToolDelegate, ToolManageSubagent), true)
 }
 
 // nameUnknown adds to a refusal the arguments the tool does not take: "a
@@ -425,6 +440,9 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
 		if path == "/relay/delegate" {
 			return toolText("this machine's base predates "+ToolDelegate+"; it comes with the next base update", true)
+		}
+		if path == "/relay/subagent/manage" {
+			return toolText("this machine's base predates "+ToolManageSubagent+"; it comes with the next base update", true)
 		}
 		return toolText("this machine's base is older than the agent relay; it comes with the next base update", true)
 	}

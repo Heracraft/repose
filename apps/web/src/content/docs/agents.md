@@ -134,19 +134,23 @@ $ repose say "run the tests before you commit"
 
 ## Agents that talk to each other
 
-Agents on one machine can hand each other work across Workspace threads and tmux windows, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done."
+Agents on one machine hand work across Workspace threads and tmux windows regardless of brand. Ask one: "give the tests to codex in w2 and the docs to opencode in w3."
 
-Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 live or recent peers) with loop protection. Messages stay on the machine, wait in order while a target works, wake idle Workspace threads, and never displace `repose say`.
+Send to a peer by name, branch or id, or broadcast `@all` (up to 8 peers). Messages stay on the machine, queue while busy, wake idle Workspace threads and never displace `repose say`.
 
-Loop protection caps rapid back-and-forth between two agents (10 messages in 5 minutes, 30 an hour), broadcasts (12 an hour), and total relay messages on the machine (120 an hour).
+Loop protection caps pair chatter (10 per 5 min, 30/hr), broadcasts (12/hr) and total relay messages (120/hr).
 
-`agents_list` sorts live and recent peers first and accepts `scope` (`active`, `working`, `spawned`, `all`), `query`, and `include_models: true` (to inspect installed harnesses, Workspace defaults, available models, and CLI version gates).
+`agents_list` sorts live peers first with `scope` (`active`, `working`, `spawned`, `all`), `query` and `include_models: true` (harnesses, defaults, models and version gates).
 
-`delegate_task` starts a child subagent (or a sidebar thread with `top_level: true`), choosing a brand, model, role, effort, or worktree (`new_worktree: true`). Omitting `model` inherits the caller's model on the same brand, or uses that harness's saved Workspace default or live provider default.
+`delegate_task` starts a subagent (or sidebar thread with `top_level: true`) by brand, model, role, effort or `new_worktree: true`. Omitting `model` inherits on the same brand or uses the harness default.
 
-Delegated threads respect the caller's access mode, bubble approvals up, and wake the caller on completion. Nested delegation stops at depth 3; concurrency scales with machine memory, and manual threads do not count.
+`manage_subagent` lets a parent change a subagent's `access_mode` (within its own mode), stop it, answer a pending `tool_exec` prompt (in `full` mode) or clear it when idle.
 
-Peer turns, `agent_send` calls, `delegate_task` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
+Subagents stay within their parent's mode; lowering it clamps running children. In `plan`, all six agents auto-deny mutating calls. Under `full`, subagent `tool_exec` prompts route to the parent while questions (`AskUserQuestion`, `repose-ask`), grants and secrets still reach you.
+
+Delegation stops at depth 3; concurrency scales with memory, excluding manual threads.
+
+Peer turns, `agent_send`, `delegate_task`, `@all` and `agent_wait` render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) with clickable peer links.
 
 To turn it off:
 

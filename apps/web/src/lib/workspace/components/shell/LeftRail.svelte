@@ -93,6 +93,12 @@
 		type SubthreadFoldState,
 		type SubthreadPartition
 	} from '$lib/workspace/relayUi';
+	import { deskTabs } from '$lib/workspace/deskTabs.svelte';
+	import {
+		completesRailDoubleClick,
+		RAIL_DOUBLE_MS,
+		type RailClick
+	} from '$lib/workspace/railDoubleClick';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
@@ -1100,7 +1106,16 @@
 		});
 	});
 
-	const canStartGoal = $derived(workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug));
+	const canStartGoal = $derived(
+		workspaceStore.goalsSupported ||
+			workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)
+	);
+
+	function canStartGoalOnMachine(slug: string): boolean {
+		if (!canStartGoal) return false;
+		const answered = workspaceStore.goalsAnsweredOn?.(slug) ?? false;
+		return !answered || workspaceStore.goalsSupportedOn(slug);
+	}
 
 	function openGoal(goal: Goal): void {
 		closeMenus();
@@ -1109,13 +1124,13 @@
 		onSelect?.();
 	}
 
-	function startGoal(opts?: { groupId?: string; thread?: ThreadSummary }): void {
+	function startGoal(opts?: { groupId?: string; thread?: ThreadSummary; machine?: string }): void {
 		closeMenus();
 		clearHoverCard();
 		workspaceStore.openStartGoalDialog(
 			opts?.thread
 				? { threadId: opts.thread.id, machine: opts.thread.machine }
-				: { groupId: opts?.groupId }
+				: { groupId: opts?.groupId, machine: opts?.machine }
 		);
 	}
 
@@ -1612,7 +1627,46 @@
 			else workspaceStore.openSideThread(thread.machine, thread.id);
 			return;
 		}
+		// A plain click on a plain row may be the first of a double-click, which keeps the tab.
+		plainRowClick =
+			!underGoal &&
+			!nested &&
+			!bulk.active &&
+			e.button === 0 &&
+			e.detail > 0 &&
+			!e.altKey &&
+			!e.metaKey &&
+			!e.ctrlKey &&
+			!e.shiftKey
+				? { machine: thread.machine, threadId: thread.id, at: e.timeStamp, x: e.clientX, y: e.clientY }
+				: null;
 		handleSelectThread(thread);
+	}
+
+	// A double-click on a plain row keeps the thread's tab, as it does on the tab and on a file.
+	// The first click selects the thread and the rail may move before the second lands, so the
+	// second is told by its time and place, and is swallowed: it cannot open or fold what moved
+	// under the pointer.
+	let plainRowClick: RailClick | null = null;
+
+	function handleRailClickCapture(e: MouseEvent): void {
+		const first = plainRowClick;
+		if (!first || e.button !== 0 || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+		if (!railEl || !(e.target instanceof Node) || !railEl.contains(e.target)) return;
+		if (!completesRailDoubleClick(first, e.timeStamp, e.clientX, e.clientY)) return;
+		e.preventDefault();
+		e.stopPropagation();
+		if (!first.kept) deskTabs.enter(first.machine, first.threadId, { keep: true });
+		plainRowClick = { ...first, at: e.timeStamp, kept: true };
+	}
+
+	/** The browser's own double-click follows the second click, on whatever row is there now. */
+	function handleRailDblClickCapture(e: MouseEvent): void {
+		const pair = plainRowClick;
+		if (!pair?.kept || e.timeStamp - pair.at > RAIL_DOUBLE_MS) return;
+		if (!railEl || !(e.target instanceof Node) || !railEl.contains(e.target)) return;
+		e.preventDefault();
+		e.stopPropagation();
 	}
 
 	function handleThreadRowDblClick(
@@ -3089,6 +3143,13 @@
 				icon: 'square-pen',
 				run: () => handleNewThread(machine.slug)
 			},
+			canStartGoalOnMachine(machine.slug) && {
+				type: 'item',
+				id: 'new-goal',
+				label: 'New goal',
+				icon: 'flag',
+				run: () => startGoal({ machine: machine.slug })
+			},
 			awake && {
 				type: 'item',
 				id: 'open-preview',
@@ -3242,6 +3303,8 @@
 	ondrop={stopDragAutoScroll}
 	ondragend={stopDragAutoScroll}
 	onblur={stopDragAutoScroll}
+	onclickcapture={handleRailClickCapture}
+	ondblclickcapture={handleRailDblClickCapture}
 	ononline={() => {
 		browserOffline = false;
 	}}

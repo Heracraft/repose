@@ -15,6 +15,7 @@
 		isCsvOrTsvName,
 		isJsonOrJsonlName
 	} from '$lib/workspace/fs';
+	import { deskSession } from '$lib/workspace/deskSession.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type {
@@ -871,10 +872,12 @@
 			<div class="fi-tabs ws-scroll" role="tablist" aria-label="Open files">
 				{#each tabs as tab (tab.id)}
 					{@const active = tab.id === activeTab?.id}
+					{@const note = deskSession.noteFor(tab.path, tab.worktree)}
 					<div
 						class="fi-tab"
 						class:is-active={active}
 						class:is-preview={tab.isPreview}
+						class:is-unseen={!active && deskSession.isUnseenFile(tab.path, tab.worktree)}
 						use:contextMenuTarget={{ label: 'Tab actions', build: () => tabMenu(tab) }}
 						role="presentation"
 					>
@@ -883,7 +886,11 @@
 							role="tab"
 							aria-selected={active}
 							class="fi-tab-btn ws-interactive"
-							title={tab.isPreview ? `${tab.path || tab.name} (preview · double-click to pin)` : (tab.path || tab.name)}
+							title={tab.isPreview
+								? `${tab.path || tab.name} (double-click to keep open)`
+								: note
+									? `${tab.path || tab.name} · ${note}`
+									: tab.path || tab.name}
 							onclick={() => workspaceStore.selectFileTab(tab.id)}
 							ondblclick={() => workspaceStore.pinFileTab(tab.id)}
 						>
@@ -1448,6 +1455,11 @@
 	.fi-tab.is-preview .fi-tab-name {
 		font-style: italic;
 		padding-right: 4px;
+	}
+	/* A file the thread's agent put here that you have not looked at: heavier, and no dot. */
+	.fi-tab.is-unseen .fi-tab-btn {
+		color: var(--ws-ink);
+		font-weight: 600;
 	}
 
 	.fi-tab-icon {

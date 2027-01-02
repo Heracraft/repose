@@ -45,13 +45,21 @@ func connectFast(ctx context.Context, e *Env, project *Project) (target sshTarge
 	if !covered {
 		return sshTarget{}, false, nil
 	}
-	if resolves, _ := aliasResolves(project.Slug, handle, gatewayFromKnownHosts(sd).Host); !resolves {
+	target = e.target(project.Slug)
+	wantHost := hostBlockHostName(sd, project.Slug, gatewayFromKnownHosts(sd).Host)
+	if resolves, _ := aliasResolves(project.Slug, handle, wantHost); !resolves {
 		return sshTarget{}, false, nil
 	}
-	target = e.target(project.Slug)
 	if masterAlive(ctx, target) {
 		timingf("connect: files cover the project, ssh master up")
 		return target, true, nil
+	}
+	// No ControlMaster is alive: re-probe owned-host LAN/VPN route before
+	// dialing so network changes flip cleanly (DECISIONS I-3042).
+	if nextHost, changed := refreshProjectLocalRoute(ctx, sd, project.Slug, false); changed {
+		if resolves, _ := aliasResolves(project.Slug, handle, nextHost); !resolves {
+			return sshTarget{}, false, nil
+		}
 	}
 	timingf("connect: files cover the project, no ssh master")
 	// As the full path: a frozen machine is woken inside the dial, and
@@ -137,7 +145,8 @@ func warmTarget(ctx context.Context, e *Env, guess *Project) (t sshTarget, cover
 	if !covered {
 		return sshTarget{}, false, false
 	}
-	if resolves, _ := aliasResolves(guess.Slug, handle, gatewayFromKnownHosts(sd).Host); !resolves {
+	wantHost := hostBlockHostName(sd, guess.Slug, gatewayFromKnownHosts(sd).Host)
+	if resolves, _ := aliasResolves(guess.Slug, handle, wantHost); !resolves {
 		return sshTarget{}, false, false
 	}
 	t = e.target(guess.Slug)

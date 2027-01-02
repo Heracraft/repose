@@ -864,6 +864,13 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 		if err != nil {
 			return i.lookupSettled(err)
 		}
+		if e.SnapshotDone.GetUnchanged() {
+			if _, err := i.pool.Exec(ctx, "update projects set last_snapshot_check_at = now() where id = $1", p.ID); err != nil {
+				i.log.Error("snapshot unchanged check update", "event", "snapshot_done", "err", err.Error())
+				return false
+			}
+			return true
+		}
 		if e.SnapshotDone.BlobPath == "" {
 			return true
 		}
@@ -875,13 +882,78 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 		if now := i.now(); ts.After(now) {
 			ts = now
 		}
-		// The digest fills a row the command's result wrote first (I-462).
-		_, err = i.pool.Exec(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at, sha256, base_version) values ($1, $2, $3, $4, $5, 'scheduled', $6, nullif($7, ''), coalesce(nullif($8, ''), (select base_version from projects where id = $2)))
-			on conflict (blob_path) do update set sha256 = coalesce(snapshots.sha256, excluded.sha256) where snapshots.project_id = excluded.project_id`,
-			store.NewID(), p.ID, p.HostID, e.SnapshotDone.BlobPath, int64(e.SnapshotDone.Bytes), ts, e.SnapshotDone.Sha256, e.SnapshotDone.BaseVersion)
+		format := e.SnapshotDone.GetFormat()
+		if format == "" {
+			format = "extents"
+		}
+		var uploadedBytes *int64
+		if u := e.SnapshotDone.GetUploadedBytes(); u > 0 {
+			v := int64(u)
+			uploadedBytes = &v
+		}
+		var snapStoreID *uuid.UUID
+		var storageBackend string
+		var hostOwner *uuid.UUID
+		if err := i.pool.QueryRow(ctx, "select owner_account_id, snapshot_store_id from hosts where id = $1", hostID).Scan(&hostOwner, &snapStoreID); err != nil && !db.IsNoRows(err) {
+			i.log.Error("snapshot event host store lookup", "event", "snapshot_done", "err", err.Error())
+			return false
+		}
+		if hostOwner != nil && snapStoreID != nil {
+			storageBackend = "byo_s3"
+		} else {
+			snapStoreID = nil
+		}
+		packs := make([]store.SnapshotPack, 0, len(e.SnapshotDone.GetPacks()))
+		for _, pk := range e.SnapshotDone.GetPacks() {
+			if pk == nil {
+				continue
+			}
+			packs = append(packs, store.SnapshotPack{
+				BlobPath:        pk.GetBlobPath(),
+				Bytes:           int64(pk.GetBytes()),
+				Sha256:          pk.GetSha256(),
+				SnapshotStoreID: snapStoreID,
+				StorageBackend:  storageBackend,
+			})
+		}
+		snapBytes := int64(e.SnapshotDone.Bytes)
+		if lb := e.SnapshotDone.GetLogicalBytes(); lb > 0 {
+			snapBytes = int64(lb)
+		}
+		var skippedPacks int
+		err = db.InTx(ctx, i.pool, func(tx db.Tx) error {
+			// The digest fills a row the command's result wrote first (I-462).
+			var snapID uuid.UUID
+			err := tx.QueryRow(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at, sha256, base_version, format, uploaded_bytes, snapshot_store_id, storage_backend)
+				values ($1, $2, $3, $4, $5, 'scheduled', $6, nullif($7, ''), coalesce(nullif($8, ''), (select base_version from projects where id = $2)), $9, $10, $11, nullif($12, ''))
+				on conflict (blob_path) do update
+				  set sha256 = coalesce(snapshots.sha256, excluded.sha256),
+				      format = case when snapshots.format = 'extents' and excluded.format <> 'extents' then excluded.format else snapshots.format end,
+				      uploaded_bytes = coalesce(snapshots.uploaded_bytes, excluded.uploaded_bytes),
+				      snapshot_store_id = coalesce(snapshots.snapshot_store_id, excluded.snapshot_store_id),
+				      storage_backend = coalesce(snapshots.storage_backend, excluded.storage_backend)
+				where snapshots.project_id = excluded.project_id
+				returning id`,
+				store.NewID(), p.ID, p.HostID, e.SnapshotDone.BlobPath, snapBytes, ts, e.SnapshotDone.Sha256, e.SnapshotDone.BaseVersion, format, uploadedBytes, snapStoreID, storageBackend).Scan(&snapID)
+			if db.IsNoRows(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if len(packs) > 0 {
+				skippedPacks, err = store.RecordSnapshotPacks(ctx, tx, p, snapID, packs)
+				return err
+			}
+			return nil
+		})
 		if err != nil {
 			i.log.Error("snapshot event insert", "event", "snapshot_done", "err", err.Error())
 			return false
+		}
+		if skippedPacks > 0 {
+			i.m.HostReportsRefused.WithLabelValues("bad_snapshot").Inc()
+			i.log.Warn("snapshot pack path outside the project's prefix", "event", "snapshot_done", "host_id", hostID.String(), "project_id", p.ID.String(), "skipped", skippedPacks)
 		}
 		return true
 	case *hostdv1.Event_ConnectorAuthFailed:

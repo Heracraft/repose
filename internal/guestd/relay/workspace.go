@@ -117,6 +117,10 @@ type WorkspaceTurnEvent struct {
 	Kind     string `json:"kind"` // prompt | completed | error | needs_input
 	State    string `json:"state,omitempty"`
 	Summary  string `json:"summary,omitempty"`
+	// NotifyThreadID names a specific Workspace thread (e.g. a full-mode parent
+	// or ancestor approver for a subagent's tool_exec prompt, I-3050) that must
+	// receive this event even if its one-shot Turn-1 subscription already ended.
+	NotifyThreadID string `json:"notify_thread_id,omitempty"`
 	// GoalChainReset marks synthetic prompt events sent by repose-workspace's
 	// restartGoalChain for older guestd builds (pre-I-2758). New guestd ignores
 	// them for loop/depth resets so Goal threads keep PairBurst protection.
@@ -360,6 +364,8 @@ func workspacePeersFingerprint(peers map[string]WorkspacePeer) string {
 		}
 		b.WriteByte('|')
 		b.WriteString(p.Role)
+		b.WriteByte('|')
+		b.WriteString(p.AccessMode)
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -403,7 +409,7 @@ func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
 	r.mu.Unlock()
 
 	if !ev.GoalChainReset {
-		r.observeAgent(agent, ev.Kind, ev.Summary)
+		r.observeAgentWithNotify(agent, ev.Kind, ev.Summary, strings.TrimSpace(ev.NotifyThreadID))
 	}
 	if ev.Kind == sample.KindCompleted || ev.Kind == sample.KindError {
 		r.signalDrain()

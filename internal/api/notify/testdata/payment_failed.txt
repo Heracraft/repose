@@ -1,10 +1,10 @@
 Your last payment failed
 
-The charge for Pro ($59.00) did not go through. Update your card in the billing portal and the next attempt takes it.
+The charge for Pro ($109.00) did not go through. Update your card in the billing portal so the next attempt succeeds.
 
-Your machines keep running for three days. After that they are snapshotted and stopped until a payment arrives.
+Your machines keep running for 3 days. After that we snapshot and stop them until a payment arrives.
 
 Update your card: https://polar.sh/repose/portal?customer_session_token=polar_cst_abc
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

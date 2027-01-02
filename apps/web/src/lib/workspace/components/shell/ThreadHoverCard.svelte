@@ -14,7 +14,8 @@
 		approvalSummary = '',
 		groupName = '',
 		parentTitle = '',
-		subagentSummary = ''
+		subagentSummary = '',
+		placement = 'side'
 	}: {
 		thread: ThreadSummary | null;
 		machine?: Machine;
@@ -25,6 +26,8 @@
 		groupName?: string;
 		parentTitle?: string;
 		subagentSummary?: string;
+		/** `side`: beside a rail row. `below`: under a tab in the header. */
+		placement?: 'side' | 'below';
 	} = $props();
 
 	const CARD_WIDTH = 288;
@@ -39,6 +42,12 @@
 		}
 		const vw = window.innerWidth;
 		const vh = window.innerHeight;
+		if (placement === 'below') {
+			return {
+				top: anchorRect.bottom + 6,
+				left: Math.max(MARGIN, Math.min(anchorRect.left, vw - CARD_WIDTH - MARGIN))
+			};
+		}
 		let left = anchorRect.right + 8;
 		if (left + CARD_WIDTH + MARGIN > vw) {
 			left = Math.max(MARGIN, anchorRect.left - CARD_WIDTH - 8);
@@ -59,6 +68,16 @@
 		if (thread.status === 'error' && thread.status_line) return thread.status_line;
 		return '';
 	});
+
+	// Where the thread stands, in one line: the agent's own, or the end of its last reply.
+	let standing = $derived.by(() => {
+		if (!thread?.handoff?.line) return '';
+		if (thread.status === 'working') return '';
+		return thread.handoff.line;
+	});
+	let lastFailed = $derived(
+		Boolean(thread && thread.outcome === 'failed' && thread.status !== 'working' && thread.status !== 'error')
+	);
 
 	let prLabel = $derived.by(() => {
 		if (!thread) return '';
@@ -83,7 +102,9 @@
 	>
 		<div class="hc-head">
 			<span class="hc-title">{thread.title || 'Untitled thread'}</span>
-			{#if status && status.kind !== 'idle'}
+			{#if lastFailed && (!status || status.kind === 'idle' || status.kind === 'unread_done')}
+				<span class="hc-status hc-status--quiet" data-testid="hover-last-failed">Last command failed</span>
+			{:else if status && status.kind !== 'idle'}
 				<span class="hc-status hc-status--{status.kind}">
 					{#if status.kind === 'working'}
 						<WorkMark thread size={11} />
@@ -172,6 +193,10 @@
 		{:else if errorSummary}
 			<div class="hc-note hc-note--error">
 				{errorSummary}
+			</div>
+		{:else if standing}
+			<div class="hc-line" data-testid="hover-standing">
+				{standing}
 			</div>
 		{/if}
 
@@ -264,6 +289,12 @@
 		background: var(--ws-status-done-wash);
 		color: var(--ws-status-done);
 	}
+	/* How the last turn ended, in words and no colour. */
+	.hc-status--quiet {
+		padding-left: 0;
+		padding-right: 0;
+		color: var(--ws-ink-2);
+	}
 
 	.hc-breadcrumb {
 		display: flex;
@@ -335,6 +366,19 @@
 		display: -webkit-box;
 		line-clamp: 3;
 		-webkit-line-clamp: 3;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+	}
+
+	/* The thread's own line on where it stands. Ink, not a wash: it is a sentence, not a state. */
+	.hc-line {
+		font-size: var(--ws-text-sm, 12.5px);
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+		overflow-wrap: anywhere;
+		display: -webkit-box;
+		line-clamp: 4;
+		-webkit-line-clamp: 4;
 		-webkit-box-orient: vertical;
 		overflow: hidden;
 	}

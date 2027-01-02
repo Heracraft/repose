@@ -298,11 +298,21 @@ func connect(ctx context.Context, e *Env, project *Project) (sshTarget, error) {
 				return sshEntryCurrent(dir) || sshEntryIncludesHosts(dir)
 			}); covered {
 				target := e.target(project.Slug)
-				if resolves, _ := aliasResolves(project.Slug, handle, gatewayFromKnownHosts(sd).Host); !resolves {
+				wantHost := hostBlockHostName(sd, project.Slug, gatewayFromKnownHosts(sd).Host)
+				if resolves, _ := aliasResolves(project.Slug, handle, wantHost); !resolves {
 					target = sshTarget{Args: []string{"-F", filepath.Join(sd, "config"), project.Slug + ".repose"}}
 				}
 				if masterAlive(ctx, target) {
 					return target, nil
+				}
+				// No warm ControlMaster: refresh owned-host direct route so Repose
+				// Desktop picks up LAN/VPN or falls back on network switch (I-3042).
+				if nextHost, changed := refreshProjectLocalRoute(ctx, sd, project.Slug, false); changed {
+					if resolves, _ := aliasResolves(project.Slug, handle, nextHost); !resolves {
+						target = sshTarget{Args: []string{"-F", filepath.Join(sd, "config"), project.Slug + ".repose"}}
+					} else {
+						target = e.target(project.Slug)
+					}
 				}
 				if resting(project) {
 					e.longSSHWait = true

@@ -192,10 +192,10 @@ func TestForkSnapshotExpires(t *testing.T) {
 	}
 }
 
-// A live project keeps at most two snapshots (MaxPerProject = 2,
-// I-2590, amending I-900's cap of seven). Repeated stops or manual
-// snapshots inside Retention retire behind the newest two, while a
-// project at or below the cap loses none.
+// A live project on a local-only owned host keeps at most two snapshots
+// (MaxPerProject = 2, I-2590, preserved by I-3047 so local host disks do not
+// grow). Repeated stops or manual snapshots inside Retention retire behind the
+// newest two, while a project at or below the cap loses none.
 func TestLiveProjectKeepsAtMostTwoSnapshots(t *testing.T) {
 	if snapshots.MaxPerProject != 2 {
 		t.Fatalf("MaxPerProject = %d, want 2", snapshots.MaxPerProject)
@@ -203,24 +203,48 @@ func TestLiveProjectKeepsAtMostTwoSnapshots(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()
 	b := blob.New()
+	hd := &hostDeletes{away: map[uuid.UUID]bool{}, sent: map[uuid.UUID][]string{}}
 	e := snapshots.New(pool, b, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	busy := project(t, pool, false)
+	e.Hosts = hd
+	ownedProject := func() (uuid.UUID, uuid.UUID) {
+		pid := project(t, pool, false)
+		var owner uuid.UUID
+		if err := pool.QueryRow(ctx, "select user_id from projects where id = $1", pid).Scan(&owner); err != nil {
+			t.Fatal(err)
+		}
+		hid := store.NewID()
+		if _, err := pool.Exec(ctx, "insert into hosts (id, name, state, owner_account_id) values ($1, $2, 'ready', $3)", hid, "own-"+hid.String()[24:], owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, "update projects set host_id = $2 where id = $1", pid, hid); err != nil {
+			t.Fatal(err)
+		}
+		return pid, hid
+	}
+	ownSnap := func(pid, hid uuid.UUID, age time.Duration) uuid.UUID {
+		id := snap(t, pool, b, pid, age, nil)
+		if _, err := pool.Exec(ctx, "update snapshots set host_id = $2 where id = $1", id, hid); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	busy, busyHost := ownedProject()
 	// Twenty stops inside one day, oldest first by age.
 	var ids []uuid.UUID
 	for i := 20; i >= 1; i-- {
-		ids = append(ids, snap(t, pool, b, busy, time.Duration(i)*time.Hour, nil))
+		ids = append(ids, ownSnap(busy, busyHost, time.Duration(i)*time.Hour))
 	}
 	// Three snapshots inside one day: one past the cap, so only the oldest goes.
-	overByOne := project(t, pool, false)
+	overByOne, overHost := ownedProject()
 	var threeIDs []uuid.UUID
 	for i := 3; i >= 1; i-- {
-		threeIDs = append(threeIDs, snap(t, pool, b, overByOne, time.Duration(i)*time.Hour, nil))
+		threeIDs = append(threeIDs, ownSnap(overByOne, overHost, time.Duration(i)*time.Hour))
 	}
 	// A project at the cap (two snapshots) loses none of them.
-	calm := project(t, pool, false)
+	calm, calmHost := ownedProject()
 	var calmIDs []uuid.UUID
 	for i := snapshots.MaxPerProject; i >= 1; i-- {
-		calmIDs = append(calmIDs, snap(t, pool, b, calm, time.Duration(i)*time.Hour, nil))
+		calmIDs = append(calmIDs, ownSnap(calm, calmHost, time.Duration(i)*time.Hour))
 	}
 	if _, err := e.Once(ctx); err != nil {
 		t.Fatal(err)
@@ -230,34 +254,140 @@ func TestLiveProjectKeepsAtMostTwoSnapshots(t *testing.T) {
 	older := ids[:len(ids)-snapshots.MaxPerProject]
 	for _, id := range newest {
 		s, _ := store.GetSnapshot(ctx, pool, id)
-		if s.DeletedAt != nil || !b.Exists(s.BlobPath) {
+		if s.DeletedAt != nil {
 			t.Fatalf("snapshot %s is within the newest %d and should survive", id, snapshots.MaxPerProject)
 		}
 	}
 	for _, id := range older {
 		s, _ := store.GetSnapshot(ctx, pool, id)
-		if s.DeletedAt == nil || b.Exists(s.BlobPath) {
+		if s.DeletedAt == nil {
 			t.Fatalf("snapshot %s is past the cap and should be gone", id)
 		}
 	}
-	if s, _ := store.GetSnapshot(ctx, pool, threeIDs[0]); s.DeletedAt == nil || b.Exists(s.BlobPath) {
+	if len(hd.sent[busyHost]) != len(older) {
+		t.Fatalf("sent %d host deletes for busyHost, want %d", len(hd.sent[busyHost]), len(older))
+	}
+	if s, _ := store.GetSnapshot(ctx, pool, threeIDs[0]); s.DeletedAt == nil {
 		t.Fatalf("oldest of three snapshots %s should be gone", threeIDs[0])
 	}
 	for _, id := range threeIDs[1:] {
 		s, _ := store.GetSnapshot(ctx, pool, id)
-		if s.DeletedAt != nil || !b.Exists(s.BlobPath) {
+		if s.DeletedAt != nil {
 			t.Fatalf("snapshot %s is within the newest %d of three and should survive", id, snapshots.MaxPerProject)
 		}
 	}
 	for _, id := range calmIDs {
 		s, _ := store.GetSnapshot(ctx, pool, id)
-		if s.DeletedAt != nil || !b.Exists(s.BlobPath) {
+		if s.DeletedAt != nil {
 			t.Fatalf("snapshot %s is within the cap of %d and should survive", id, snapshots.MaxPerProject)
 		}
 	}
 	// The sweep is idempotent: a second run has nothing left to take.
 	if d, err := e.Once(ctx); err != nil || len(d) != 0 {
 		t.Fatalf("second run: %v %v", d, err)
+	}
+}
+
+// TestTieredSevenDayRetentionOffSiteAndPackGC verifies DECISIONS I-3047
+// (amending I-2590): an off-site fleet project keeps up to 6 snapshots within
+// the last 24h (retiring the 7th+), keeps 1 newest snapshot per UTC calendar
+// day across days 2..7 (retiring same-day duplicates), keeps its single newest
+// snapshot past 7 days, and SweepPacks reaps unreferenced packs cleanly.
+func TestTieredSevenDayRetentionOffSiteAndPackGC(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	b := blob.New()
+	now := time.Date(2027, 1, 10, 18, 0, 0, 0, time.UTC)
+	e := snapshots.New(pool, b, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	e.Now = func() time.Time { return now }
+
+	snapAt := func(pid uuid.UUID, takenAt time.Time) uuid.UUID {
+		t.Helper()
+		id := store.NewID()
+		path := pid.String() + "/" + id.String() + ".img.zst"
+		if _, err := pool.Exec(ctx, "insert into snapshots (id, project_id, blob_path, bytes, reason, taken_at) values ($1, $2, $3, 1, 'scheduled', $4)", id, pid, path, takenAt); err != nil {
+			t.Fatal(err)
+		}
+		b.Put(path, 1)
+		return id
+	}
+	packAt := func(pid uuid.UUID, createdAt time.Time) (uuid.UUID, string) {
+		t.Helper()
+		id := store.NewID()
+		path := pid.String() + "/packs/" + id.String() + ".pack"
+		if _, err := pool.Exec(ctx, "insert into snapshot_packs (id, project_id, blob_path, bytes, sha256, created_at) values ($1, $2, $3, 65536, 'deadbeef', $4)", id, pid, path, createdAt); err != nil {
+			t.Fatal(err)
+		}
+		b.Put(path, 65536)
+		return id, path
+	}
+
+	fleet := project(t, pool, false)
+	var wantKeep, wantRetire []uuid.UUID
+
+	// Last 24h: 8 snapshots -> newest 6 survive, oldest 2 retire.
+	recentHours := []int{22, 19, 16, 13, 10, 7, 4, 1}
+	var recentIDs []uuid.UUID
+	for _, hAgo := range recentHours {
+		recentIDs = append(recentIDs, snapAt(fleet, now.Add(-time.Duration(hAgo)*time.Hour)))
+	}
+	wantRetire = append(wantRetire, recentIDs[0], recentIDs[1])
+	wantKeep = append(wantKeep, recentIDs[2:]...)
+
+	// Days 2..6 (UTC Jan 8, 7, 6, 5, 4): 3 snapshots each day -> only 21:00 UTC survives.
+	for dayOffset := 2; dayOffset <= 6; dayOffset++ {
+		day := time.Date(2027, 1, 10-dayOffset, 0, 0, 0, 0, time.UTC)
+		s1 := snapAt(fleet, day.Add(3*time.Hour))
+		s2 := snapAt(fleet, day.Add(11*time.Hour))
+		s3 := snapAt(fleet, day.Add(21*time.Hour))
+		wantRetire = append(wantRetire, s1, s2)
+		wantKeep = append(wantKeep, s3)
+	}
+
+	// Older than 7 days (Jan 2): retires because newer snapshots exist.
+	tooOld := snapAt(fleet, now.Add(-8*24*time.Hour))
+	wantRetire = append(wantRetire, tooOld)
+
+	// Pack GC: unreferenced pack on a retired snapshot goes; shared pack survives.
+	retiredPack, retiredPackPath := packAt(fleet, now.Add(-20*time.Hour))
+	sharedPack, sharedPackPath := packAt(fleet, now.Add(-20*time.Hour))
+	linkPack(t, pool, recentIDs[0], retiredPack) // retired (7th/8th in 24h)
+	linkPack(t, pool, recentIDs[0], sharedPack)  // retired
+	linkPack(t, pool, recentIDs[7], sharedPack)  // kept (newest)
+
+	// Separate fleet project with a single 30-day-old snapshot keeps it past 7d.
+	quietFleet := project(t, pool, false)
+	onlyOld := snapAt(quietFleet, now.Add(-30*24*time.Hour))
+	wantKeep = append(wantKeep, onlyOld)
+
+	deleted, err := e.Once(ctx)
+	if err != nil {
+		t.Fatalf("Once: %v", err)
+	}
+	if len(deleted) != len(wantRetire) {
+		t.Fatalf("deleted %d snapshots (%v), want %d (%v)", len(deleted), deleted, len(wantRetire), wantRetire)
+	}
+	for _, id := range wantKeep {
+		s, _ := store.GetSnapshot(ctx, pool, id)
+		if s.DeletedAt != nil || !b.Exists(s.BlobPath) {
+			t.Fatalf("snapshot %s (taken %s) should survive", id, s.TakenAt)
+		}
+	}
+	for _, id := range wantRetire {
+		s, _ := store.GetSnapshot(ctx, pool, id)
+		if s.DeletedAt == nil || b.Exists(s.BlobPath) {
+			t.Fatalf("snapshot %s (taken %s) should be retired", id, s.TakenAt)
+		}
+	}
+	if packDeletedAt(t, pool, retiredPack) == nil || b.Exists(retiredPackPath) {
+		t.Fatal("pack referenced only by retired snapshot should have been swept")
+	}
+	if packDeletedAt(t, pool, sharedPack) != nil || !b.Exists(sharedPackPath) {
+		t.Fatal("pack still referenced by surviving snapshot must not be swept")
+	}
+	// Idempotent second run.
+	if d, err := e.Once(ctx); err != nil || len(d) != 0 {
+		t.Fatalf("second run deleted %v (%v), want 0", d, err)
 	}
 }
 
@@ -455,5 +585,158 @@ func TestGoneWithHostRowsLeaveAfterAWeek(t *testing.T) {
 	}
 	if s, _ := store.GetSnapshot(ctx, pool, recentSnap); s.DeletedAt != nil {
 		t.Fatal("the row of yesterday's destroy went")
+	}
+}
+
+func insertPack(t *testing.T, pool *db.Pool, b *blob.Fake, pid uuid.UUID, age time.Duration) (uuid.UUID, string) {
+	t.Helper()
+	id := store.NewID()
+	path := pid.String() + "/packs/" + id.String() + ".pack"
+	if _, err := pool.Exec(context.Background(), "insert into snapshot_packs (id, project_id, blob_path, bytes, sha256, created_at) values ($1, $2, $3, 65536, 'deadbeef', $4)", id, pid, path, time.Now().Add(-age)); err != nil {
+		t.Fatal(err)
+	}
+	b.Put(path, 65536)
+	return id, path
+}
+
+func linkPack(t *testing.T, pool *db.Pool, snapID, packID uuid.UUID) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), "insert into snapshot_pack_refs (snapshot_id, pack_id) values ($1, $2)", snapID, packID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func packDeletedAt(t *testing.T, pool *db.Pool, packID uuid.UUID) *time.Time {
+	t.Helper()
+	var d *time.Time
+	if err := pool.QueryRow(context.Background(), "select deleted_at from snapshot_packs where id = $1", packID).Scan(&d); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestSweepPacksRefCountingRestoreProtectionAndOrphanGrace(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	b := blob.New()
+	now := time.Now()
+	e := snapshots.New(pool, b, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	e.Now = func() time.Time { return now }
+
+	// 1. Shared pack referenced by snap1 (expired) and snap2 (live):
+	//    When snap1 expires, sharedPack MUST survive; once snap2 also expires,
+	//    sharedPack IS deleted.
+	pShared := project(t, pool, false)
+	snap1 := snap(t, pool, b, pShared, 10*24*time.Hour, nil) // expired
+	snap2 := snap(t, pool, b, pShared, 2*24*time.Hour, nil)  // live (newest)
+	sharedPack, sharedPath := insertPack(t, pool, b, pShared, 10*24*time.Hour)
+	snap1OnlyPack, snap1OnlyPath := insertPack(t, pool, b, pShared, 10*24*time.Hour)
+	linkPack(t, pool, snap1, sharedPack)
+	linkPack(t, pool, snap2, sharedPack)
+	linkPack(t, pool, snap1, snap1OnlyPack)
+
+	// 2. Pack referenced ONLY by a snapshot with restoring_op_id IS NOT NULL:
+	//    MUST NEVER be deleted even if the snapshot is expired (or even if
+	//    deleted_at were somehow set while restoring_op_id is held).
+	pRestore := project(t, pool, false)
+	restoringSnap := snap(t, pool, b, pRestore, 30*24*time.Hour, nil)
+	_ = snap(t, pool, b, pRestore, time.Hour, nil)
+	restoreOpID := store.NewID()
+	if _, err := pool.Exec(ctx, "insert into ops (id, project_id, kind, state, params) values ($1, $2, 'restore', 'running', '{}')", restoreOpID, pRestore); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "update snapshots set restoring_op_id = $2 where id = $1", restoringSnap, restoreOpID); err != nil {
+		t.Fatal(err)
+	}
+	restoringPack, restoringPath := insertPack(t, pool, b, pRestore, 30*24*time.Hour)
+	linkPack(t, pool, restoringSnap, restoringPack)
+
+	// Also verify protection if a snapshot row has deleted_at set AND restoring_op_id IS NOT NULL.
+	restoringDeletedSnap := snap(t, pool, b, pRestore, 40*24*time.Hour, nil)
+	if _, err := pool.Exec(ctx, "update snapshots set deleted_at = $2, restoring_op_id = $3 where id = $1", restoringDeletedSnap, now.Add(-24*time.Hour), restoreOpID); err != nil {
+		t.Fatal(err)
+	}
+	restoringDeletedPack, restoringDeletedPath := insertPack(t, pool, b, pRestore, 40*24*time.Hour)
+	linkPack(t, pool, restoringDeletedSnap, restoringDeletedPack)
+
+	// 3. Orphan packs (no refs, e.g. aborted uploads):
+	//    youngOrphan (1h old < 6h grace) MUST NOT be deleted.
+	//    oldOrphan (7h old > 6h grace) MUST be deleted.
+	pOrphan := project(t, pool, false)
+	youngOrphan, youngOrphanPath := insertPack(t, pool, b, pOrphan, 1*time.Hour)
+	oldOrphan, oldOrphanPath := insertPack(t, pool, b, pOrphan, 7*time.Hour)
+
+	// Run Once (runs Sweep then SweepPacks).
+	deletedSnaps, err := e.Once(ctx)
+	if err != nil {
+		t.Fatalf("Once #1: %v", err)
+	}
+	if len(deletedSnaps) != 1 || deletedSnaps[0] != snap1 {
+		t.Fatalf("Once #1 deleted snaps = %v, want [%s]", deletedSnaps, snap1)
+	}
+
+	// snap1OnlyPack and oldOrphan must be deleted.
+	if packDeletedAt(t, pool, snap1OnlyPack) == nil || b.Exists(snap1OnlyPath) {
+		t.Fatal("snap1OnlyPack should have been deleted after snap1 expired")
+	}
+	if packDeletedAt(t, pool, oldOrphan) == nil || b.Exists(oldOrphanPath) {
+		t.Fatal("oldOrphan (past grace) should have been deleted")
+	}
+
+	// sharedPack, restoringPack, restoringDeletedPack, youngOrphan must survive!
+	for name, tc := range map[string]struct {
+		id   uuid.UUID
+		path string
+	}{
+		"sharedPack":           {sharedPack, sharedPath},
+		"restoringPack":        {restoringPack, restoringPath},
+		"restoringDeletedPack": {restoringDeletedPack, restoringDeletedPath},
+		"youngOrphan":          {youngOrphan, youngOrphanPath},
+	} {
+		if packDeletedAt(t, pool, tc.id) != nil || !b.Exists(tc.path) {
+			t.Fatalf("%s should survive Once #1", name)
+		}
+	}
+
+	// Now advance clock past grace for youngOrphan AND expire snap2 (by adding newer snap3 and advancing past Retention).
+	snap3 := snap(t, pool, b, pShared, 0, nil)
+	_ = snap3
+	now = now.Add(8 * 24 * time.Hour)
+	// Also keep snap3 fresh relative to new now so snap2 expires.
+	if _, err := pool.Exec(ctx, "update snapshots set taken_at = $2 where id = $1", snap3, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	deletedSnaps, err = e.Once(ctx)
+	if err != nil {
+		t.Fatalf("Once #2: %v", err)
+	}
+	if !slices.Contains(deletedSnaps, snap2) {
+		t.Fatalf("Once #2 deleted snaps = %v, expected snap2 (%s)", deletedSnaps, snap2)
+	}
+	if packDeletedAt(t, pool, sharedPack) == nil || b.Exists(sharedPath) {
+		t.Fatal("sharedPack should be deleted once snap2 also expired")
+	}
+	if packDeletedAt(t, pool, youngOrphan) == nil || b.Exists(youngOrphanPath) {
+		t.Fatal("youngOrphan should be deleted once past grace")
+	}
+	// Restoring packs STILL protected!
+	if packDeletedAt(t, pool, restoringPack) != nil || !b.Exists(restoringPath) {
+		t.Fatal("restoringPack was deleted while restoring_op_id was set")
+	}
+	if packDeletedAt(t, pool, restoringDeletedPack) != nil || !b.Exists(restoringDeletedPath) {
+		t.Fatal("restoringDeletedPack was deleted while restoring_op_id was set")
+	}
+
+	// Release restoring_op_id -> restoringDeletedPack can now be swept.
+	if _, err := pool.Exec(ctx, "update snapshots set restoring_op_id = null where id = $1", restoringDeletedSnap); err != nil {
+		t.Fatal(err)
+	}
+	deletedPacks, failed, err := e.SweepPacks(ctx)
+	if err != nil || failed != 0 {
+		t.Fatalf("SweepPacks after release: deleted=%v failed=%d err=%v", deletedPacks, failed, err)
+	}
+	if !slices.Contains(deletedPacks, restoringDeletedPack) || packDeletedAt(t, pool, restoringDeletedPack) == nil || b.Exists(restoringDeletedPath) {
+		t.Fatalf("restoringDeletedPack should be deleted after releasing restoring_op_id: %v", deletedPacks)
 	}
 }

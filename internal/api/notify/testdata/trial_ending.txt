@@ -1,10 +1,10 @@
 Your free week ends soon
 
-On 4 October 2026 at 14:00 UTC we charge $29.00 for Solo, and the plan continues.
+On 4 October 2026 at 14:00 UTC we charge $29.00 for Solo, and your plan continues.
 
-To cancel before then, open your plan page. The plan then ends with the free week: your machines stop and their snapshots are kept 30 days.
+Cancel on your plan page before then if you do not want to continue. We stop your machines at the end of the week and keep their snapshots for 30 days.
 
-Your plan: https://repose.run/billing
+Manage your plan: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

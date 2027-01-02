@@ -40,6 +40,9 @@ const (
 	HostdLabel  = "run.repose.hostd"
 	UpdateLabel = "run.repose.hostd-update"
 	GuestPrefix = "run.repose.guest@"
+	// BasePrefix starts the job that serves a base image which is still
+	// arriving (internal/hostd/basedisk).
+	BasePrefix = "run.repose.repose-base-"
 )
 
 // Bundle is the bundle's file name in a hostd-<version> release.
@@ -52,9 +55,14 @@ const Bundle = "repose-host-darwin-arm64.tar.gz"
 var BundleFiles = []string{"hostd", "repose-vm", "repose-hostd-update", "mke2fs", "e2fsck", "dumpe2fs", "debugfs", "zstd"}
 
 // BundleOptionalLibs are optional shared libraries packed under lib/ for
-// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808). Bundles
-// built without them remain valid and byte-for-byte unchanged.
-var BundleOptionalLibs = []string{"libgfxstream_backend.dylib", "libvulkan_kosmickrisp.dylib"}
+// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808, I-3044).
+// Bundles built without them remain valid and byte-for-byte unchanged.
+var BundleOptionalLibs = []string{
+	"libgfxstream_backend.dylib",
+	"libvulkan_kosmickrisp.dylib",
+	"librepose-gfxseq.dylib",
+	"libSPIRV-Tools.dylib",
+}
 
 // Paths is the layout under a root; tests move the root.
 type Paths struct {

@@ -28,6 +28,7 @@ type Project struct {
 	// HostName is the owned host's name, beside its id (I-1392); a host
 	// repose runs has none.
 	HostName         string     `json:"host_name,omitempty"`
+	LocalAddrs       []string   `json:"local_addrs,omitempty"`
 	GuestIP          string     `json:"guest_ip,omitempty"`
 	AgentDefault     string     `json:"agent_default"`
 	HoldBaseUpdates  bool       `json:"hold_base_updates"`
@@ -122,8 +123,13 @@ func (f *Fake) out(p *project) Project {
 	o := p.Project
 	o.Sized = true
 	for _, h := range f.ownedHosts {
-		if h.ID == o.HostID && !h.oldHostd {
-			o.Sized = false
+		if h.ID == o.HostID {
+			if !h.oldHostd {
+				o.Sized = false
+			}
+			if len(h.localAddrs) > 0 {
+				o.LocalAddrs = append([]string(nil), h.localAddrs...)
+			}
 		}
 	}
 	if o.State != "running" || o.Resting != nil || o.HostUnreachable {
@@ -515,6 +521,19 @@ type userRec struct {
 	personal []*personalRev
 	// secrets is the account's secrets, for every project (I-697).
 	secrets map[string]*SecretMeta
+	// hostStorage is the account's BYO S3 snapshot bucket config (I-3048); nil when unconfigured.
+	hostStorage *fakeHostStorage
+}
+
+type fakeHostStorage struct {
+	Bucket          string
+	Region          string
+	Endpoint        string
+	Prefix          string
+	DisableSSE      bool
+	AccessKeyID     string
+	SecretAccessKey string
+	UpdatedAt       time.Time
 }
 
 type project struct {

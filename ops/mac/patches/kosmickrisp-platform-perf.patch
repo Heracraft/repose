@@ -1,0 +1,2556 @@
+# Repose Apple Silicon KosmicKrisp Vulkan-to-Metal platform patch (DECISIONS I-3044).
+# Base: upstream Mesa commit 40b9935220e9c38880d6528a5e3f8e270a573c95 (MIT).
+#
+# Adds opt-in MESA_KK_EXPERIMENTAL switches covering narrower Metal stage barriers
+# (preserving full visibility on post-render occlusion query writes), vectorized
+# SSBO/UBO loads with per-component bounds fallback, checked SSBO writes closing
+# out-of-bounds compute buffer overwrites, dual Metal command queues, 16x16 tiles
+# on >=4 color attachments, user-interactive submit thread QoS, direct Metal
+# compiler texture built-ins with startup probe fallback, fast-path timeline wait
+# checks, and redundant full sample-mask skipping.
+#
+# See src/kosmickrisp/vulkan/kk_debug.h for each MESA_KK_EXPERIMENTAL flag.
+# SPDX-License-Identifier: MIT
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index d0976539b3c..331ced953eb 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -23,7 +23,8 @@ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+                 enum mtl_math_mode math_mode,
+-                enum mtl_math_floating_point_functions math_fp_fns);
++                enum mtl_math_floating_point_functions math_fp_fns,
++                bool preserve_invariance);
+ mtl_function_descriptor *
+ mtl_new_library_function_descriptor(mtl_library *library,
+                                     const char *entry_point);
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f0f6a612ca2..a13f266525c 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -38,7 +38,8 @@ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+                 enum mtl_math_mode math_mode,
+-                enum mtl_math_floating_point_functions math_fp_fns)
++                enum mtl_math_floating_point_functions math_fp_fns,
++                bool preserve_invariance)
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+@@ -48,6 +49,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+       opts.languageVersion = (MTLLanguageVersion)msl_version;
+       opts.mathMode = (MTLMathMode)math_mode;
+       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
++      opts.preserveInvariance = preserve_invariance;
+ 
+       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+       desc.source = ns_src;
+diff --git a/src/kosmickrisp/bridge/mtl_render_state.h b/src/kosmickrisp/bridge/mtl_render_state.h
+index 5f96f15b6bd..17eeb3f8901 100644
+--- a/src/kosmickrisp/bridge/mtl_render_state.h
++++ b/src/kosmickrisp/bridge/mtl_render_state.h
+@@ -92,6 +92,8 @@ void mtl_render_pass_descriptor_set_render_target_width(
+ void mtl_render_pass_descriptor_set_render_target_height(
+    mtl_render_pass_descriptor *descriptor, uint32_t height);
+ 
++void mtl_render_pass_descriptor_set_tile_size(
++   mtl_render_pass_descriptor *descriptor, uint32_t width, uint32_t height);
+ void mtl_render_pass_descriptor_set_default_raster_sample_count(
+    mtl_render_pass_descriptor *descriptor, uint32_t sample_count);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_render_state.m b/src/kosmickrisp/bridge/mtl_render_state.m
+index 13c06c830b0..97b3a29c157 100644
+--- a/src/kosmickrisp/bridge/mtl_render_state.m
++++ b/src/kosmickrisp/bridge/mtl_render_state.m
+@@ -229,6 +229,17 @@ mtl_render_pass_descriptor_set_render_target_height(mtl_render_pass_descriptor *
+    }
+ }
+ 
++void
++mtl_render_pass_descriptor_set_tile_size(mtl_render_pass_descriptor *descriptor,
++                                         uint32_t width, uint32_t height)
++{
++   @autoreleasepool {
++      MTL4RenderPassDescriptor *desc = (MTL4RenderPassDescriptor *)descriptor;
++      desc.tileWidth = width;
++      desc.tileHeight = height;
++   }
++}
++
+ void
+ mtl_render_pass_descriptor_set_default_raster_sample_count(mtl_render_pass_descriptor *descriptor,
+                                                            uint32_t sample_count)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 11af4e79ba5..f0f084a31eb 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -20,7 +20,8 @@ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+                 enum mtl_language_version msl_version,
+                 enum mtl_math_mode math_mode,
+-                enum mtl_math_floating_point_functions math_fp_fns)
++                enum mtl_math_floating_point_functions math_fp_fns,
++                bool preserve_invariance)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_render_state.c b/src/kosmickrisp/bridge/stubs/mtl_render_state.c
+index 054608a9515..2f251ae99cc 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_render_state.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_render_state.c
+@@ -148,6 +148,12 @@ mtl_render_pass_descriptor_set_render_target_height(
+ {
+ }
+ 
++void
++mtl_render_pass_descriptor_set_tile_size(mtl_render_pass_descriptor *descriptor,
++                                         uint32_t width, uint32_t height)
++{
++}
++
+ void
+ mtl_render_pass_descriptor_set_default_raster_sample_count(
+    mtl_render_pass_descriptor *descriptor, uint32_t sample_count)
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index e63c1a08f4c..d34fbce0e90 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -442,3 +442,38 @@ vk_dependency_info_to_mtl(const struct VkDependencyInfo *pDependencyInfo,
+       *before_stages = vk_pipeline_stages_to_mtl_stages(
+          dst_stages_temp, false, cond_rendering_ext_enabled);
+ }
++
++void
++vk_dependency_info_barrier_to_mtl(
++   const struct VkDependencyInfo *pDependencyInfo, uint32_t index,
++   enum mtl_stages *after_stages, enum mtl_stages *before_stages,
++   bool cond_rendering_ext_enabled, bool *indirect)
++{
++   VkPipelineStageFlags2 src, dst;
++   if (index < pDependencyInfo->memoryBarrierCount) {
++      src = pDependencyInfo->pMemoryBarriers[index].srcStageMask;
++      dst = pDependencyInfo->pMemoryBarriers[index].dstStageMask;
++   } else if ((index -= pDependencyInfo->memoryBarrierCount) <
++              pDependencyInfo->bufferMemoryBarrierCount) {
++      src = pDependencyInfo->pBufferMemoryBarriers[index].srcStageMask;
++      dst = pDependencyInfo->pBufferMemoryBarriers[index].dstStageMask;
++   } else {
++      index -= pDependencyInfo->bufferMemoryBarrierCount;
++      src = pDependencyInfo->pImageMemoryBarriers[index].srcStageMask;
++      dst = pDependencyInfo->pImageMemoryBarriers[index].dstStageMask;
++   }
++
++   *after_stages =
++      vk_pipeline_stages_to_mtl_stages(src, true, cond_rendering_ext_enabled);
++   enum mtl_stages before = 0u;
++   if (indirect) {
++      *indirect = (dst & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0u;
++      if (*indirect) {
++         dst &= ~VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
++         before = MTL_STAGE_DISPATCH;
++      }
++   }
++   *before_stages =
++      before |
++      vk_pipeline_stages_to_mtl_stages(dst, false, cond_rendering_ext_enabled);
++}
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.h b/src/kosmickrisp/bridge/vk_to_mtl_map.h
+index 94a28503ccd..fe046f87a21 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.h
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.h
+@@ -114,4 +114,13 @@ void vk_dependency_info_to_mtl(const struct VkDependencyInfo *pDependencyInfo,
+                                enum mtl_stages *before_stages,
+                                bool cond_rendering_ext_enabled);
+ 
++/* Same for a single barrier. `index` counts memory, buffer and image barriers
++ * in that order. If `indirect` is not NULL, it is set to whether the barrier
++ * has indirect commands as a consumer, and `before_stages` then only covers
++ * indirect dispatches, not indirect draws. */
++void vk_dependency_info_barrier_to_mtl(
++   const struct VkDependencyInfo *pDependencyInfo, uint32_t index,
++   enum mtl_stages *after_stages, enum mtl_stages *before_stages,
++   bool cond_rendering_ext_enabled, bool *indirect);
++
+ #endif /* KK_MTL_TO_VK_MAP_H */
+diff --git a/src/kosmickrisp/compiler/msl_iomap.c b/src/kosmickrisp/compiler/msl_iomap.c
+index 669e655f109..a592487bf2d 100644
+--- a/src/kosmickrisp/compiler/msl_iomap.c
++++ b/src/kosmickrisp/compiler/msl_iomap.c
+@@ -131,6 +131,8 @@ varying_slot_semantic(struct nir_to_msl_ctx *ctx, unsigned location,
+    } else {
+       P(ctx, "[[");
+       varying_slot_name(ctx, location, component);
++      if (location == VARYING_SLOT_POS && ctx->relaxed_math)
++         P(ctx, ", invariant");
+       P(ctx, "]]");
+    }
+ }
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 9143440c19c..e0c7c38fe9b 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -24,6 +24,9 @@ struct nir_to_msl_ctx {
+    nir_shader *shader;
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
++   bool fast_minmax;
++   bool relaxed_math;
++   bool texture_builtins;
+    bool uses_per_draw_data;
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+diff --git a/src/kosmickrisp/compiler/msl_texture_builtins_probe.h b/src/kosmickrisp/compiler/msl_texture_builtins_probe.h
+new file mode 100644
+index 00000000000..1f102349494
+--- /dev/null
++++ b/src/kosmickrisp/compiler/msl_texture_builtins_probe.h
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: MIT */
++
++/* A shader with every texture built-in that nir_to_msl.c can emit, for each
++ * texture shape. See "Texture built-ins" there. */
++
++#pragma once
++
++static const char msl_texture_builtins_probe[] =
++   "#include <metal_stdlib>\n"
++   "using namespace metal;\n"
++   "#pragma METAL internals : enable\n"
++   "#define ARGS(...) __VA_ARGS__\n"
++   "#define NONE static_cast<thread bool *>(nullptr)\n"
++   "#define READS __metal_get_read_sampler()\n"
++   "#define SAMPLED int(access::sample)\n"
++   "#define ACCESS int(access::read_write), int(memory_coherence_device)\n"
++   "#define SAMPLE(OP, N, T, C, G, O, E) T OP##_##N(__metal_##N t, "
++      "__metal_sampler_t s, float4 c, uint i) { return __metal_##OP##_##N(t, "
++      "s, C O, true, c.w, c.w, SAMPLED, NONE E) + "
++      "__metal_##OP##_##N##_grad(t, s, C, c.G, c.G, c.w O, SAMPLED, NONE E); "
++      "}\n"
++   "#define GATHER(OP, N, C, O, E) float4 OP##_##N(__metal_##N t, "
++      "__metal_sampler_t s, float4 c, uint i) { return __metal_##OP##_##N(t, "
++      "s, C O, SAMPLED, NONE E); }\n"
++   "#define QUERY(N, C) float4 query_##N(__metal_##N t, __metal_sampler_t "
++      "s, float4 c, uint i) { return float4(__metal_get_width_##N(t, i), "
++      "__metal_get_height_##N(t, i), __metal_calculate_clamped_lod_##N(t, s, "
++      "c.C, SAMPLED), __metal_calculate_unclamped_lod_##N(t, s, c.C, "
++      "SAMPLED)) + float(__metal_get_num_mip_levels_##N(t)); }\n"
++   "#define LAYERS(N) uint layers_##N(__metal_##N t) { return "
++      "__metal_get_array_size_##N(t); }\n"
++   "#define READ(N, T, C, O, E) T read_##N(__metal_##N t, uint4 c) { "
++      "return __metal_read_##N(t, READS, C O, ACCESS, NONE E); }\n"
++   "#define WRITE(N, C, L) void write_##N(__metal_##N t, uint4 c, float4 "
++      "v) { __metal_write_##N(t, C, v L, ACCESS, "
++      "__METAL_TEXTURE_WRITE_ROUNDING_MODE__); __metal_fence_##N(t); }\n"
++   "#define ATOMIC(OP, N, C, O) uint4 OP##_##N(__metal_##N t, uint4 c) { "
++      "return __metal_atomic_##OP##_explicit_##N(t, C O, c, "
++      "__METAL_MEMORY_ORDER_RELAXED__, int(access::read_write)); }\n"
++   "#define ATOMICS(N, C, O) ATOMIC(fetch_add, N, ARGS(C), ARGS(O)) "
++      "ATOMIC(fetch_min, N, ARGS(C), ARGS(O)) ATOMIC(fetch_max, N, ARGS(C), "
++      "ARGS(O)) ATOMIC(fetch_and, N, ARGS(C), ARGS(O)) ATOMIC(fetch_or, N, "
++      "ARGS(C), ARGS(O)) ATOMIC(fetch_xor, N, ARGS(C), ARGS(O)) "
++      "ATOMIC(exchange, N, ARGS(C), ARGS(O))\n"
++   "#define COLOR , float4()\n"
++   "#define OFFSET2 , true, int2(0)\n"
++   "#define OFFSET3 , true, int3(0)\n"
++   "SAMPLE(sample, texture_2d_t, float4, c.xy, xy, ARGS(OFFSET2), "
++      "ARGS(COLOR))\n"
++   "SAMPLE(sample, texture_2d_array_t, float4, ARGS(c.xy, i), xy, "
++      "ARGS(OFFSET2), ARGS(COLOR))\n"
++   "SAMPLE(sample, texture_3d_t, float4, c.xyz, xyz, ARGS(OFFSET3), "
++      "ARGS(COLOR))\n"
++   "SAMPLE(sample, texture_cube_t, float4, c.xyz, xyz, , ARGS(COLOR))\n"
++   "SAMPLE(sample, texture_cube_array_t, float4, ARGS(c.xyz, i), xyz, , "
++      "ARGS(COLOR))\n"
++   "SAMPLE(sample, depth_2d_t, float, c.xy, xy, ARGS(OFFSET2), )\n"
++   "SAMPLE(sample, depth_2d_array_t, float, ARGS(c.xy, i), xy, "
++      "ARGS(OFFSET2), )\n"
++   "SAMPLE(sample, depth_cube_t, float, c.xyz, xyz, , )\n"
++   "SAMPLE(sample, depth_cube_array_t, float, ARGS(c.xyz, i), xyz, , )\n"
++   "SAMPLE(sample_compare, depth_2d_t, float, ARGS(c.xy, c.w), xy, "
++      "ARGS(OFFSET2), )\n"
++   "SAMPLE(sample_compare, depth_2d_array_t, float, ARGS(c.xy, i, c.w), "
++      "xy, ARGS(OFFSET2), )\n"
++   "SAMPLE(sample_compare, depth_cube_t, float, ARGS(c.xyz, c.w), xyz, , )\n"
++   "SAMPLE(sample_compare, depth_cube_array_t, float, ARGS(c.xyz, i, c.w), "
++      "xyz, , )\n"
++   "GATHER(gather, texture_2d_t, c.xy, ARGS(OFFSET2, int(component::w)), "
++      "ARGS(COLOR))\n"
++   "GATHER(gather, texture_2d_array_t, ARGS(c.xy, i), ARGS(OFFSET2, "
++      "int(component::w)), ARGS(COLOR))\n"
++   "GATHER(gather, texture_cube_t, c.xyz, ARGS(, int(component::w)), "
++      "ARGS(COLOR))\n"
++   "GATHER(gather, texture_cube_array_t, ARGS(c.xyz, i), ARGS(, "
++      "int(component::w)), ARGS(COLOR))\n"
++   "GATHER(gather, depth_2d_t, c.xy, ARGS(OFFSET2), )\n"
++   "GATHER(gather, depth_2d_array_t, ARGS(c.xy, i), ARGS(OFFSET2), )\n"
++   "GATHER(gather, depth_cube_t, c.xyz, , )\n"
++   "GATHER(gather, depth_cube_array_t, ARGS(c.xyz, i), , )\n"
++   "GATHER(gather_compare, depth_2d_t, ARGS(c.xy, c.w), ARGS(OFFSET2), )\n"
++   "GATHER(gather_compare, depth_2d_array_t, ARGS(c.xy, i, c.w), "
++      "ARGS(OFFSET2), )\n"
++   "GATHER(gather_compare, depth_cube_t, ARGS(c.xyz, c.w), , )\n"
++   "GATHER(gather_compare, depth_cube_array_t, ARGS(c.xyz, i, c.w), , )\n"
++   "QUERY(texture_2d_t, xy)\n"
++   "QUERY(texture_2d_array_t, xy)\n"
++   "QUERY(texture_3d_t, xyz)\n"
++   "QUERY(texture_cube_t, xyz)\n"
++   "QUERY(texture_cube_array_t, xyz)\n"
++   "QUERY(depth_2d_t, xy)\n"
++   "QUERY(depth_2d_array_t, xy)\n"
++   "QUERY(depth_cube_t, xyz)\n"
++   "QUERY(depth_cube_array_t, xyz)\n"
++   "uint depth_texture_3d_t(__metal_texture_3d_t t, uint i) { return "
++      "__metal_get_depth_texture_3d_t(t, i); }\n"
++   "uint width_texture_buffer_1d_t(__metal_texture_buffer_1d_t t) { return "
++      "__metal_get_width_texture_buffer_1d_t(t); }\n"
++   "LAYERS(texture_2d_array_t)\n"
++   "LAYERS(texture_cube_array_t)\n"
++   "LAYERS(depth_2d_array_t)\n"
++   "LAYERS(depth_cube_array_t)\n"
++   "READ(texture_2d_t, float4, c.xy, ARGS(, uint2(0), c.w), ARGS(COLOR))\n"
++   "READ(texture_2d_array_t, float4, ARGS(c.xy, c.z), ARGS(, uint2(0), "
++      "c.w), ARGS(COLOR))\n"
++   "READ(texture_3d_t, float4, c.xyz, ARGS(, uint3(0), c.w), ARGS(COLOR))\n"
++   "READ(texture_cube_t, float4, ARGS(c.xy, c.z), ARGS(, c.w), "
++      "ARGS(COLOR))\n"
++   "READ(texture_cube_array_t, float4, ARGS(c.xy, c.z, c.w), ARGS(, c.w), "
++      "ARGS(COLOR))\n"
++   "READ(texture_buffer_1d_t, float4, c.x, , ARGS(COLOR))\n"
++   "READ(depth_2d_t, float, c.xy, ARGS(, uint2(0), c.w), )\n"
++   "READ(depth_2d_array_t, float, ARGS(c.xy, c.z), ARGS(, uint2(0), c.w), "
++      ")\n"
++   "WRITE(texture_2d_t, c.xy, ARGS(, c.w))\n"
++   "WRITE(texture_2d_array_t, ARGS(c.xy, c.z), ARGS(, c.w))\n"
++   "WRITE(texture_3d_t, c.xyz, ARGS(, c.w))\n"
++   "WRITE(texture_cube_t, ARGS(c.xy, c.z), ARGS(, c.w))\n"
++   "WRITE(texture_cube_array_t, ARGS(c.xy, c.z, c.w), ARGS(, c.w))\n"
++   "WRITE(texture_buffer_1d_t, c.x, )\n"
++   "ATOMICS(texture_2d_t, c.xy, ARGS(, uint2(0)))\n"
++   "ATOMICS(texture_2d_array_t, ARGS(c.xy, c.z), ARGS(, uint2(0)))\n"
++   "ATOMICS(texture_3d_t, c.xyz, ARGS(, uint3(0)))\n"
++   "ATOMICS(texture_buffer_1d_t, c.x, )\n";
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 07533391790..91707958ba4 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -243,8 +243,9 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+                      const char *name)
+ {
+    /* Metal's precise:: functions are fp32 only */
+-   if (instr->def.bit_size == 32 && (nir_alu_instr_is_inf_preserve(instr) ||
+-                                     nir_alu_instr_is_nan_preserve(instr)))
++   if (!ctx->relaxed_math && instr->def.bit_size == 32 &&
++       (nir_alu_instr_is_inf_preserve(instr) ||
++        nir_alu_instr_is_nan_preserve(instr)))
+       P(ctx, "precise::");
+ 
+    alu_funclike(ctx, instr, name);
+@@ -309,6 +310,7 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+    case nir_op_imul:
+    case nir_op_fmul:
+       if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14)) &&
++          !ctx->relaxed_math &&
+           (nir_alu_instr_is_inf_preserve(instr) ||
+            nir_alu_instr_is_nan_preserve(instr)) &&
+           alu_has_const_src(instr, 2))
+@@ -489,6 +491,7 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+          alu_src_to_msl(ctx, instr, 0);
+          P(ctx, ") * (");
+          if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14)) &&
++             !ctx->relaxed_math &&
+              (nir_alu_instr_is_inf_preserve(instr) ||
+               nir_alu_instr_is_nan_preserve(instr)) &&
+              alu_has_const_src(instr, 3))
+@@ -513,7 +516,8 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+        * value to int which then won't be able to demote for 16-bit values...
+        */
+       const bool is_min = instr->op == nir_op_fmin;
+-      if (nir_alu_instr_is_signed_zero_preserve(instr)) {
++      if (nir_alu_instr_is_signed_zero_preserve(instr) &&
++          !ctx->fast_minmax) {
+          const char *ftype = msl_type_for_def(ctx->types, &instr->def);
+          const char *utype = msl_uint_type(instr->def.bit_size, 1);
+          alu_fcmp_to_msl(ctx, instr, "==");
+@@ -1036,6 +1040,465 @@ msl_interpolant_method(struct nir_to_msl_ctx *ctx, nir_src *src)
+    }
+ }
+ 
++static nir_src *
++nir_tex_get_src(struct nir_tex_instr *tex, nir_tex_src_type type)
++{
++   int idx = nir_tex_instr_src_index(tex, type);
++   if (idx == -1)
++      return NULL;
++   return &tex->src[idx].src;
++}
++
++static void
++tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
++{
++   texture_src_coord_swizzle(ctx, nir_tex_get_src(tex, nir_tex_src_coord),
++                             tex->coord_components, false, tex->is_array);
++}
++
++/* Texture built-ins
++ *
++ * The texture types of the Metal standard library are class templates with
++ * thousands of lines each. The Metal compiler spends 60 to 120 ms on every one
++ * a shader uses, which is most of the time it takes to compile a shader. All
++ * their methods do is call a compiler built-in, so we can call it ourselves.
++ *
++ * Apple does not document these built-ins. msl_texture_builtins_probe is a
++ * shader with every call we can emit, and the driver goes back to the classes
++ * if Metal rejects it. Shaders with 1D or multisampled textures, or with an
++ * operation that tex_has_builtin() and image_has_builtin() do not know, use
++ * the classes as well.
++ *
++ * The handles live in structs that the compiler copies the way it copies the
++ * classes, so that it generates the same code. The base and the constructor of
++ * Handle matter: without them it cannot merge the load of a texture handle
++ * with the load that checks it for null, and loads the handle twice.
++ */
++struct texture_info {
++   /* What follows __metal_ in the type and __metal_<op>_ in the calls */
++   const char *shape;
++   /* Component type */
++   const char *type;
++   const char *access;
++   const char *coherence;
++   enum glsl_sampler_dim dim;
++   bool is_depth;
++};
++
++static const char msl_handle_types[] =
++   "struct HandleBase {};\n"
++   "template <typename T> struct Handle : HandleBase {\n"
++   "    Handle() thread {}\n"
++   "    T h;\n"
++   "};\n"
++   "struct SamplerHandle { __metal_sampler_t h; };\n"
++   "struct SamplerHandleTable { SamplerHandle handles[%d]; };\n";
++
++#define MSL_NO_RESIDENCY "static_cast<thread bool *>(nullptr)"
++
++static const char *
++texture_shape(enum glsl_sampler_dim dim, bool is_array, bool is_depth)
++{
++   switch (dim) {
++   case GLSL_SAMPLER_DIM_2D:
++      if (is_depth)
++         return is_array ? "depth_2d_array_t" : "depth_2d_t";
++      return is_array ? "texture_2d_array_t" : "texture_2d_t";
++   case GLSL_SAMPLER_DIM_CUBE:
++      if (is_depth)
++         return is_array ? "depth_cube_array_t" : "depth_cube_t";
++      return is_array ? "texture_cube_array_t" : "texture_cube_t";
++   case GLSL_SAMPLER_DIM_3D:
++      return "texture_3d_t";
++   case GLSL_SAMPLER_DIM_BUF:
++      return "texture_buffer_1d_t";
++   default:
++      return NULL;
++   }
++}
++
++static bool
++get_texture_info(nir_src *handle, struct texture_info *info)
++{
++   nir_intrinsic_instr *load = nir_src_as_intrinsic(*handle);
++   if (!load || (load->intrinsic != nir_intrinsic_load_texture_handle_kk &&
++                 load->intrinsic != nir_intrinsic_load_depth_texture_kk))
++      return false;
++
++   info->dim = nir_intrinsic_image_dim(load);
++   info->is_depth = load->intrinsic == nir_intrinsic_load_depth_texture_kk;
++   info->shape =
++      texture_shape(info->dim, nir_intrinsic_image_array(load), info->is_depth);
++   info->type = info->is_depth
++                   ? "float"
++                   : tex_type_name(nir_intrinsic_dest_type(load));
++   info->access = info->dim == GLSL_SAMPLER_DIM_BUF ? "access::read"
++                                                    : "access::sample";
++   info->coherence = "memory_coherence_threadgroup";
++
++   /* Must match msl_emit_texture_type */
++   if (!info->is_depth) {
++      if (nir_intrinsic_access(load) & ACCESS_COHERENT)
++         info->coherence = "memory_coherence_device";
++      switch (nir_intrinsic_flags(load)) {
++      case MSL_ACCESS_READ:
++         info->access = "access::read";
++         break;
++      case MSL_ACCESS_WRITE:
++         info->access = "access::write";
++         break;
++      case MSL_ACCESS_READ_WRITE:
++         info->access = "access::read_write";
++         info->coherence = "memory_coherence_device";
++         break;
++      }
++   }
++   return info->shape != NULL;
++}
++
++static bool
++tex_has_builtin(nir_tex_instr *tex)
++{
++   struct texture_info info;
++   nir_src *handle = nir_tex_get_src(tex, nir_tex_src_texture_handle);
++   nir_src *sampler = nir_tex_get_src(tex, nir_tex_src_sampler_handle);
++
++   if (!handle || !get_texture_info(handle, &info) || tex->is_sparse)
++      return false;
++
++   switch (tex->op) {
++   case nir_texop_tex:
++   case nir_texop_txb:
++   case nir_texop_txl:
++   case nir_texop_txd:
++   case nir_texop_lod:
++      return sampler && info.dim != GLSL_SAMPLER_DIM_BUF;
++   case nir_texop_tg4:
++      return sampler && (info.dim == GLSL_SAMPLER_DIM_2D ||
++                         info.dim == GLSL_SAMPLER_DIM_CUBE);
++   case nir_texop_txf:
++      return info.dim != GLSL_SAMPLER_DIM_CUBE;
++   case nir_texop_txs:
++      return true;
++   case nir_texop_query_levels:
++      return info.dim != GLSL_SAMPLER_DIM_BUF;
++   default:
++      return false;
++   }
++}
++
++static bool
++is_image_intrinsic(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_bindless_image_levels:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_bindless_image_atomic:
++   case nir_intrinsic_bindless_image_atomic_swap:
++   case nir_intrinsic_bindless_image_fence_kk:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++image_has_builtin(nir_intrinsic_instr *instr)
++{
++   struct texture_info info;
++
++   if (!get_texture_info(&instr->src[0], &info))
++      return false;
++
++   switch (instr->intrinsic) {
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_bindless_image_store:
++   case nir_intrinsic_bindless_image_fence_kk:
++      return true;
++   case nir_intrinsic_bindless_image_levels:
++      return info.dim != GLSL_SAMPLER_DIM_BUF;
++   case nir_intrinsic_bindless_image_atomic:
++      return instr->def.bit_size == 32 && info.dim != GLSL_SAMPLER_DIM_CUBE &&
++             nir_atomic_op_type(nir_intrinsic_atomic_op(instr)) !=
++                nir_type_float;
++   default:
++      return false;
++   }
++}
++
++static bool
++shader_has_texture_builtins(nir_shader *shader)
++{
++   nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex) {
++            if (!tex_has_builtin(nir_instr_as_tex(instr)))
++               return false;
++         } else if (instr->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            if (is_image_intrinsic(intrin->intrinsic) &&
++                !image_has_builtin(intrin))
++               return false;
++         }
++      }
++   }
++   return true;
++}
++
++/* The methods take scalars of a fixed type. Keep the conversion explicit, the
++ * source may be a half, or an integer of the other signedness. */
++static void
++scalar_arg_to_msl(struct nir_to_msl_ctx *ctx, const char *type, nir_src *src)
++{
++   if (src) {
++      P(ctx, ", %s(", type);
++      src_to_msl(ctx, src);
++      P(ctx, ")");
++   } else {
++      P(ctx, ", %s(0)", type);
++   }
++}
++
++static void
++texture_call_begin(struct nir_to_msl_ctx *ctx, const struct texture_info *info,
++                   const char *op, const char *suffix, nir_src *handle)
++{
++   P(ctx, "__metal_%s_%s%s(", op, info->shape, suffix);
++   src_to_msl(ctx, handle);
++   P(ctx, ".h");
++}
++
++static void
++sampler_arg_to_msl(struct nir_to_msl_ctx *ctx, nir_src *sampler)
++{
++   P(ctx, ", ");
++   src_to_msl(ctx, sampler);
++   P(ctx, ".h, ");
++}
++
++/* Ends a call that returns texels */
++static void
++texture_call_end(struct nir_to_msl_ctx *ctx, const struct texture_info *info,
++                 bool has_coherence)
++{
++   P(ctx, ", int(%s)", info->access);
++   if (has_coherence)
++      P(ctx, ", int(%s)", info->coherence);
++   P(ctx, ", " MSL_NO_RESIDENCY);
++   if (!info->is_depth)
++      P(ctx, ", %s4()", info->type);
++   P(ctx, ")");
++}
++
++/* Cubes take no offset */
++static void
++texture_offset_to_msl(struct nir_to_msl_ctx *ctx,
++                      const struct texture_info *info, nir_src *offset)
++{
++   if (info->dim == GLSL_SAMPLER_DIM_CUBE)
++      return;
++   P(ctx, ", true, ");
++   if (offset)
++      src_to_msl(ctx, offset);
++   else
++      P(ctx, "int%d(0)", info->dim == GLSL_SAMPLER_DIM_3D ? 3 : 2);
++}
++
++static void
++tex_to_msl_builtin(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
++{
++   nir_src *handle = nir_tex_get_src(tex, nir_tex_src_texture_handle);
++   nir_src *sampler = nir_tex_get_src(tex, nir_tex_src_sampler_handle);
++   nir_src *bias = nir_tex_get_src(tex, nir_tex_src_bias);
++   nir_src *lod = nir_tex_get_src(tex, nir_tex_src_lod);
++   nir_src *min_lod = nir_tex_get_src(tex, nir_tex_src_min_lod);
++   nir_src *offset = nir_tex_get_src(tex, nir_tex_src_offset);
++   nir_src *comparator = nir_tex_get_src(tex, nir_tex_src_comparator);
++   struct texture_info info;
++   ASSERTED bool has_info = get_texture_info(handle, &info);
++   assert(has_info);
++
++   switch (tex->op) {
++   case nir_texop_tex:
++   case nir_texop_txb:
++   case nir_texop_txl:
++   case nir_texop_txd: {
++      nir_src *ddx = nir_tex_get_src(tex, nir_tex_src_ddx);
++      nir_src *ddy = nir_tex_get_src(tex, nir_tex_src_ddy);
++
++      texture_call_begin(ctx, &info, comparator ? "sample_compare" : "sample",
++                         ddx ? "_grad" : "", handle);
++      sampler_arg_to_msl(ctx, sampler);
++      tex_coord_swizzle(ctx, tex);
++      if (comparator)
++         scalar_arg_to_msl(ctx, "float", comparator);
++      if (ddx) {
++         P(ctx, ", ");
++         src_to_msl(ctx, ddx);
++         P(ctx, ", ");
++         src_to_msl(ctx, ddy);
++         scalar_arg_to_msl(ctx, "float", min_lod);
++         texture_offset_to_msl(ctx, &info, offset);
++      } else {
++         texture_offset_to_msl(ctx, &info, offset);
++         P(ctx, ", %s", lod ? "true" : "false");
++         scalar_arg_to_msl(ctx, "float", lod ? lod : bias);
++         scalar_arg_to_msl(ctx, "float", min_lod);
++      }
++      texture_call_end(ctx, &info, false);
++      break;
++   }
++   case nir_texop_txf:
++      texture_call_begin(ctx, &info, "read", "", handle);
++      P(ctx, ", __metal_get_read_sampler(), ");
++      tex_coord_swizzle(ctx, tex);
++      if (info.dim != GLSL_SAMPLER_DIM_BUF) {
++         P(ctx, ", uint%d(0)", info.dim == GLSL_SAMPLER_DIM_3D ? 3 : 2);
++         scalar_arg_to_msl(ctx, "uint", lod);
++      }
++      texture_call_end(ctx, &info, true);
++      break;
++   case nir_texop_txs: {
++      static const char *const sizes[] = {"get_width", "get_height",
++                                          "get_depth"};
++      unsigned count = info.dim == GLSL_SAMPLER_DIM_BUF  ? 1
++                       : info.dim == GLSL_SAMPLER_DIM_3D ? 3
++                                                         : 2;
++      const char *type = tex_type_name(tex->dest_type);
++      if (tex->def.num_components > 1u) {
++         P(ctx, "%s%d(", type, tex->def.num_components);
++      } else {
++         P(ctx, "%s(", type);
++      }
++      for (unsigned i = 0; i < count; i++) {
++         if (i)
++            P(ctx, ", ");
++         texture_call_begin(ctx, &info, sizes[i], "", handle);
++         if (info.dim != GLSL_SAMPLER_DIM_BUF)
++            scalar_arg_to_msl(ctx, "uint", lod);
++         P(ctx, ")");
++      }
++      if (tex->is_array) {
++         P(ctx, ", ");
++         texture_call_begin(ctx, &info, "get_array_size", "", handle);
++         P(ctx, ")");
++      }
++      P(ctx, ")");
++      break;
++   }
++   case nir_texop_query_levels:
++      texture_call_begin(ctx, &info, "get_num_mip_levels", "", handle);
++      P(ctx, ")");
++      break;
++   case nir_texop_tg4:
++      texture_call_begin(ctx, &info, comparator ? "gather_compare" : "gather",
++                         "", handle);
++      sampler_arg_to_msl(ctx, sampler);
++      tex_coord_swizzle(ctx, tex);
++      if (comparator)
++         scalar_arg_to_msl(ctx, "float", comparator);
++      texture_offset_to_msl(ctx, &info, offset);
++      if (!info.is_depth)
++         P(ctx, ", int(component::%c)", "xyzw"[tex->component]);
++      texture_call_end(ctx, &info, false);
++      break;
++   case nir_texop_lod: {
++      nir_src *coord = nir_tex_get_src(tex, nir_tex_src_coord);
++      nir_src *max_lod = nir_tex_get_src(tex, nir_tex_src_max_lod_kk);
++      /* See tex_to_msl */
++      P(ctx, "float2(clamp(");
++      texture_call_begin(ctx, &info, "calculate_clamped_lod", "", handle);
++      sampler_arg_to_msl(ctx, sampler);
++      src_to_msl(ctx, coord);
++      P(ctx, ", int(%s))", info.access);
++      if (bias) {
++         P(ctx, " + ");
++         src_to_msl(ctx, bias);
++      }
++      P(ctx, ", ");
++      src_to_msl(ctx, min_lod);
++      P(ctx, ", ");
++      src_to_msl(ctx, max_lod);
++      P(ctx, "), ");
++      texture_call_begin(ctx, &info, "calculate_unclamped_lod", "", handle);
++      sampler_arg_to_msl(ctx, sampler);
++      src_to_msl(ctx, coord);
++      P(ctx, ", int(%s)))", info.access);
++      break;
++   }
++   default:
++      UNREACHABLE("tex_has_builtin accepted an unknown operation");
++   }
++   P(ctx, ";\n");
++}
++
++static void
++image_to_msl_builtin(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
++{
++   nir_src *handle = &instr->src[0];
++   struct texture_info info;
++   ASSERTED bool has_info = get_texture_info(handle, &info);
++   assert(has_info);
++
++   const bool is_buffer = info.dim == GLSL_SAMPLER_DIM_BUF;
++   const bool is_cube = info.dim == GLSL_SAMPLER_DIM_CUBE;
++   const unsigned dims = info.dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
++
++   switch (instr->intrinsic) {
++   case nir_intrinsic_bindless_image_levels:
++      texture_call_begin(ctx, &info, "get_num_mip_levels", "", handle);
++      P(ctx, ");\n");
++      break;
++   case nir_intrinsic_bindless_image_load:
++      texture_call_begin(ctx, &info, "read", "", handle);
++      P(ctx, ", __metal_get_read_sampler(), ");
++      image_coord_swizzle(ctx, instr);
++      if (!is_buffer) {
++         if (!is_cube)
++            P(ctx, ", uint%d(0)", dims);
++         scalar_arg_to_msl(ctx, "uint", &instr->src[3]);
++      }
++      texture_call_end(ctx, &info, true);
++      /* A read returns four components */
++      P(ctx, ".%.*s;\n", instr->def.num_components, "xyzw");
++      break;
++   case nir_intrinsic_bindless_image_store:
++      P_INDENT(ctx);
++      texture_call_begin(ctx, &info, "write", "", handle);
++      P(ctx, ", ");
++      image_coord_swizzle(ctx, instr);
++      P(ctx, ", ");
++      src_to_msl(ctx, &instr->src[3]);
++      if (!is_buffer)
++         scalar_arg_to_msl(ctx, "uint", &instr->src[4]);
++      P(ctx, ", int(%s), int(%s), __METAL_TEXTURE_WRITE_ROUNDING_MODE__);\n",
++        info.access, info.coherence);
++      break;
++   case nir_intrinsic_bindless_image_atomic: {
++      char op[64];
++      snprintf(op, sizeof(op), "%s_explicit",
++               atomic_op_to_msl(nir_intrinsic_atomic_op(instr)));
++      texture_call_begin(ctx, &info, op, "", handle);
++      P(ctx, ", ");
++      image_coord_swizzle(ctx, instr);
++      if (!is_buffer)
++         P(ctx, ", uint%d(0)", dims);
++      P(ctx, ", %s4(", info.type);
++      src_to_msl(ctx, &instr->src[3]);
++      P(ctx, "), __METAL_MEMORY_ORDER_RELAXED__, int(%s)).x;\n", info.access);
++      break;
++   }
++   case nir_intrinsic_bindless_image_fence_kk:
++      P_INDENT(ctx);
++      texture_call_begin(ctx, &info, "fence", "", handle);
++      P(ctx, ");\n");
++      break;
++   default:
++      UNREACHABLE("image_has_builtin accepted an unknown intrinsic");
++   }
++}
++
+ static void
+ msl_emit_texture_type(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+ {
+@@ -1045,7 +1508,12 @@ msl_emit_texture_type(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    const char *dim = texture_dim(nir_intrinsic_image_dim(instr));
+    const char *arrayed = nir_intrinsic_image_array(instr) ? "_array" : "";
+ 
+-   if (instr->intrinsic == nir_intrinsic_load_texture_handle_kk) {
++   if (ctx->texture_builtins) {
++      P(ctx, "Handle<__metal_%s>",
++        texture_shape(nir_intrinsic_image_dim(instr),
++                      nir_intrinsic_image_array(instr),
++                      instr->intrinsic == nir_intrinsic_load_depth_texture_kk));
++   } else if (instr->intrinsic == nir_intrinsic_load_texture_handle_kk) {
+       const char *access = "";
+       const char *coherent = nir_intrinsic_access(instr) & ACCESS_COHERENT
+                                 ? ", memory_coherence_device"
+@@ -1109,6 +1577,10 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    if (instrinsic_needs_dest_type(instr)) {
+       P_IND(ctx, "t%d = ", instr->def.index);
+    }
++   if (ctx->texture_builtins && is_image_intrinsic(instr->intrinsic)) {
++      image_to_msl_builtin(ctx, instr);
++      return;
++   }
+    switch (instr->intrinsic) {
+    case nir_intrinsic_decl_reg: {
+       const char *reg_type = msl_uint_type(nir_intrinsic_bit_size(instr),
+@@ -1564,7 +2036,11 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, ";\n");
+       break;
+    case nir_intrinsic_load_sampler_handle_kk:
+-      P(ctx, "sampler_table.handles[");
++      if (ctx->texture_builtins) {
++         P(ctx, "((constant SamplerHandleTable &)sampler_table).handles[");
++      } else {
++         P(ctx, "sampler_table.handles[");
++      }
+       src_to_msl(ctx, &instr->src[0]);
+       P(ctx, "];\n");
+       break;
+@@ -1795,22 +2271,6 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+    }
+ }
+ 
+-static nir_src *
+-nir_tex_get_src(struct nir_tex_instr *tex, nir_tex_src_type type)
+-{
+-   int idx = nir_tex_instr_src_index(tex, type);
+-   if (idx == -1)
+-      return NULL;
+-   return &tex->src[idx].src;
+-}
+-
+-static void
+-tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+-{
+-   texture_src_coord_swizzle(ctx, nir_tex_get_src(tex, nir_tex_src_coord),
+-                             tex->coord_components, false, tex->is_array);
+-}
+-
+ static void
+ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+ {
+@@ -1821,6 +2281,11 @@ tex_to_msl(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
+ 
+    P_IND(ctx, "t%d = ", tex->def.index);
+ 
++   if (ctx->texture_builtins) {
++      tex_to_msl_builtin(ctx, tex);
++      return;
++   }
++
+    switch (tex->op) {
+    case nir_texop_tex:
+    case nir_texop_txb:
+@@ -2052,6 +2517,9 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+ {
+    unsigned fp_math_ctrl = alu->fp_math_ctrl;
+ 
++   if (ctx->relaxed_math)
++      return NULL;
++
+    /* TODO_KOSMICKRISP Investigate why bcsel do not have inf nan preserve */
+    if (alu->op == nir_op_bcsel) {
+       for (unsigned i = 0; i < 3; i++) {
+@@ -2460,6 +2928,11 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+             const char *type = msl_type_for_def(ctx->types, def);
+             if (!type)
+                continue;
++            if (ctx->texture_builtins &&
++                nir_def_is_intrinsic(def) &&
++                nir_def_as_intrinsic(def)->intrinsic ==
++                   nir_intrinsic_load_sampler_handle_kk)
++               type = "SamplerHandle";
+             P_IND(ctx, "%s t%u;\n", type, def->index);
+          }
+       }
+@@ -2500,9 +2973,13 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .fast_minmax = options->fast_minmax,
++      .relaxed_math = options->relaxed_math,
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
++   ctx.texture_builtins =
++      options->texture_builtins && shader_has_texture_builtins(shader);
+ 
+    P(&ctx, "// Generated by Mesa compiler\n");
+    if (shader->info.stage == MESA_SHADER_COMPUTE ||
+@@ -2510,6 +2987,10 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       P(&ctx, "#include <metal_compute>\n");
+    P(&ctx, "#include <metal_stdlib>\n");
+    P(&ctx, "using namespace metal;\n");
++   if (ctx.texture_builtins) {
++      P(&ctx, "#pragma METAL internals : enable\n");
++      P(&ctx, msl_handle_types, MSL_MAX_SAMPLERS);
++   }
+ 
+    msl_emit_constant_data(&ctx, shader);
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index c0df7293e43..d18574600cb 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -18,6 +18,19 @@ struct nir_to_msl_options {
+    void *mem_ctx;
+    uint64_t disabled_workarounds;
+ 
++   /* Let min/max return either zero for (-0, +0) */
++   bool fast_minmax;
++
++   /* The library gets compiled in relaxed math mode, which keeps NaN and
++    * infinity. Emit no math mode per operation, and mark the vertex position
++    * as invariant instead: Metal then computes it the same way in every shader
++    * that contains the same operations. */
++   bool relaxed_math;
++
++   /* Call the texture built-ins of the Metal compiler instead of the methods
++    * of the texture classes where possible. Compiles several times faster. */
++   bool texture_builtins;
++
+    /* Required to correctly declare fragment outputs. Shader may contain
+     * shrinked writes which can lead to writting less components than the ones
+     * the render target has. This leads to an incorrect calculation of the
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index ed10963ff5c..4d18998be18 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -60,6 +60,64 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+    util_dynarray_clear(&cmd->ts_stage_map);
+ }
+ 
++static bool
++kk_cmd_has_pending_barrier(const struct kk_cmd_buffer *cmd)
++{
++   for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.pending); i++) {
++      if (cmd->barrier.pending[i])
++         return true;
++   }
++   return false;
++}
++
++void
++kk_cmd_add_pending_barrier(struct kk_cmd_buffer *cmd,
++                           enum mtl_stages after_stages,
++                           enum mtl_stages before_stages)
++{
++   enum mtl_stages enabled_stages = kk_enabled_stages(kk_cmd_buffer_device(cmd));
++   after_stages &= enabled_stages;
++   before_stages &= enabled_stages;
++
++   if (after_stages == 0u)
++      return;
++
++   u_foreach_bit(i, (uint32_t)before_stages)
++      cmd->barrier.pending[mtl_stage_to_index((enum mtl_stages)(1u << i))] |=
++         after_stages;
++   if (cmd->barrier.alias)
++      cmd->barrier.pending_alias |= before_stages;
++}
++
++/* Takes the next group of consumer stages that wait for the same producers out
++ * of `wait`. Stages in and outside of `separate` never end up in one group.
++ * Returns false once it is empty. */
++static bool
++next_barrier_group(enum mtl_stages enabled_stages, enum mtl_stages wait[10],
++                   enum mtl_stages separate, enum mtl_stages *after,
++                   enum mtl_stages *before)
++{
++   *after = 0u;
++   *before = 0u;
++   u_foreach_bit(i, (uint32_t)enabled_stages) {
++      enum mtl_stages stage = (enum mtl_stages)(1u << i);
++      uint index = mtl_stage_to_index(stage);
++      if (!wait[index] || (*after && (wait[index] != *after ||
++                                      !(stage & separate) !=
++                                         !(*before & separate))))
++         continue;
++
++      *after = wait[index];
++      *before |= stage;
++      wait[index] = 0u;
++   }
++   return *after != 0u;
++}
++
++static void kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
++                                          mtl_command_encoder *encoder,
++                                          bool keep_render);
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+ end_recording(struct kk_cmd_buffer *cmd)
+@@ -70,30 +128,45 @@ end_recording(struct kk_cmd_buffer *cmd)
+       return;
+ 
+    /* Add a barrier for all dependency chain stages for which we haven't seen
+-    * actual work because we can only track within the command buffer. */
+-   enum mtl_stages chained_stages_after = 0u;
+-   for (uint i = 0u; i < ARRAY_SIZE(cmd->barrier.chained_stages); i++) {
+-      if (!cmd->barrier.chained_stages[i])
+-         continue;
++    * actual work because we can only track within the command buffer. Each
++    * stage only needs the producers of its own chain. */
++   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
++   enum mtl_stages wait[10] = {0u};
++   enum mtl_stages after, before;
++   bool has_chain = false;
++   u_foreach_bit(i, (uint32_t)enabled_stages) {
++      uint index = mtl_stage_to_index((enum mtl_stages)(1u << i));
++      wait[index] = cmd->barrier.chained_stages[index] & enabled_stages;
++      has_chain |= wait[index] != 0u;
++   }
+ 
+-      chained_stages_after |= cmd->barrier.chained_stages[i];
++   if (KK_EXPERIMENTAL(SPLIT_COMPUTE)) {
++      /* Every command buffer starts with a fragment to fragment barrier. */
++      if (!(cmd->barrier.pending_alias & MTL_STAGE_FRAGMENT))
++         cmd->barrier.pending[mtl_stage_to_index(MTL_STAGE_FRAGMENT)] &=
++            ~MTL_STAGE_FRAGMENT;
++      if (cmd->metal.compute && kk_cmd_has_pending_barrier(cmd))
++         kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute, false);
+    }
+ 
+-   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+-   if ((chained_stages_after & enabled_stages) != 0u) {
+-      if (cmd->metal.compute != NULL) {
+-         mtl_barrier_after_stages(cmd->metal.compute, chained_stages_after,
+-                                  enabled_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+-      } else if (cmd->metal.render != NULL) {
+-         mtl_barrier_after_stages(cmd->metal.render, chained_stages_after,
+-                                  enabled_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+-      } else {
+-         /* Start a new compute encoder which will flush the pending barrier. */
+-         cmd->barrier.pending.after = chained_stages_after;
+-         cmd->barrier.pending.before = enabled_stages;
++   if (cmd->metal.compute == NULL && cmd->metal.render == NULL) {
++      /* No encoder is open: start a compute encoder, which flushes the pending
++       * barriers. Pending barriers without a chain need it as well, such as
++       * fragment to fragment. */
++      while (next_barrier_group(enabled_stages, wait, 0u, &after, &before))
++         kk_cmd_add_pending_barrier(cmd, after, before);
++      if (has_chain || kk_cmd_has_pending_barrier(cmd)) {
+          cs_get_compute(cmd);
++         kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute, false);
++      }
++   } else {
++      while (next_barrier_group(enabled_stages, wait, 0u, &after, &before)) {
++         if (cmd->metal.compute != NULL)
++            mtl_barrier_after_stages(cmd->metal.compute, after, before,
++                                     kk_cmd_barrier_visibility(cmd));
++         else
++            mtl_barrier_after_stages(cmd->metal.render, after, before,
++                                     kk_cmd_barrier_visibility(cmd));
+       }
+    }
+ 
+@@ -203,9 +276,15 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    memset(&cmd->state, 0, sizeof(cmd->state));
+    cmd->uses_heap = false;
+ 
+-   cmd->barrier.pending.after = 0u;
+-   cmd->barrier.pending.before = 0u;
++   memset(cmd->barrier.pending, 0, sizeof(cmd->barrier.pending));
+    memset(cmd->barrier.chained_stages, 0, sizeof(cmd->barrier.chained_stages));
++   cmd->barrier.indirect_draw = true;
++   cmd->barrier.alias = false;
++   cmd->barrier.pending_alias = 0u;
++   cmd->barrier.maybe_used = 0u;
++   cmd->barrier.used = 0u;
++   memset(cmd->barrier.leading, 0, sizeof(cmd->barrier.leading));
++   memset(cmd->barrier.external, 0, sizeof(cmd->barrier.external));
+    memset(cmd->barrier.needs_consumer_barrier, 0,
+           sizeof(cmd->barrier.needs_consumer_barrier));
+ }
+@@ -250,6 +329,9 @@ kk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+    }
+ 
+    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
++   cmd->barrier.indirect_draw = true;
++   if (KK_EXPERIMENTAL(SPLIT_COMPUTE))
++      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
+    cmd->one_time_submit =
+       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+ 
+@@ -295,32 +377,52 @@ kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+       mtl_encoder_push_debug_group(encoder, label->pLabelName);
+ }
+ 
++/* The GPU resolves the barriers of an encoder before it runs any of its
++ * commands, and a compute encoder only starts once all earlier compute
++ * encoders are done. A barrier between two render stages in a compute encoder
++ * therefore also makes the render stage wait for earlier compute work.
++ * `keep_render` leaves those barriers pending for the next render encoder. */
+ static void
+ kk_cmd_flush_pending_barriers(struct kk_cmd_buffer *cmd,
+-                              mtl_command_encoder *encoder)
++                              mtl_command_encoder *encoder, bool keep_render)
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    enum mtl_stages enabled_stages = kk_enabled_stages(dev);
++   enum mtl_stages kept[10] = {0u};
++
++   if (keep_render) {
++      u_foreach_bit(i, (uint32_t)(enabled_stages &
++                                  MTL_STAGES_ALL_RENDER_ENCODER)) {
++         uint index = mtl_stage_to_index((enum mtl_stages)(1u << i));
++         kept[index] = cmd->barrier.pending[index] &
++                       ~MTL_STAGES_ALL_COMPUTE_ENCODER;
++         cmd->barrier.pending[index] &= MTL_STAGES_ALL_COMPUTE_ENCODER;
++      }
++   }
+ 
+-   cmd->barrier.pending.after &= enabled_stages;
+-   cmd->barrier.pending.before &= enabled_stages;
+-
+-   if (cmd->barrier.pending.before != 0u && cmd->barrier.pending.after != 0u) {
+-      mtl_barrier_after_queue_stages(encoder, cmd->barrier.pending.after,
+-                                     cmd->barrier.pending.before,
+-                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++   enum mtl_stages after, before;
++   while (next_barrier_group(enabled_stages, cmd->barrier.pending,
++                             cmd->barrier.pending_alias, &after, &before)) {
++      mtl_barrier_after_queue_stages(
++         encoder, after, before,
++         kk_barrier_visibility(before & cmd->barrier.pending_alias));
+ 
+-      u_foreach_bit(i, (uint32_t)cmd->barrier.pending.before) {
++      u_foreach_bit(i, (uint32_t)before) {
+          /* We won't need consumer barriers for these stages in the future. */
+-         enum mtl_stages stage = (enum mtl_stages)(1u << i);
+-         uint index = mtl_stage_to_index(stage);
+-         cmd->barrier.needs_consumer_barrier[index] &=
+-            ~cmd->barrier.pending.after;
++         uint index = mtl_stage_to_index((enum mtl_stages)(1u << i));
++         cmd->barrier.needs_consumer_barrier[index] &= ~after;
+       }
+    }
+ 
+-   cmd->barrier.pending.before = 0u;
+-   cmd->barrier.pending.after = 0u;
++   enum mtl_stages still_alias = 0u;
++   if (keep_render) {
++      memcpy(cmd->barrier.pending, kept, sizeof(kept));
++      u_foreach_bit(i, (uint32_t)cmd->barrier.pending_alias) {
++         if (kept[mtl_stage_to_index((enum mtl_stages)(1u << i))])
++            still_alias |= (enum mtl_stages)(1u << i);
++      }
++   }
++   cmd->barrier.pending_alias = still_alias;
+ }
+ 
+ void
+@@ -336,7 +438,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+ 
+-   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
++   kk_cmd_flush_pending_barriers(cmd, cmd->metal.render, false);
+    kk_encoder_update_debug(cmd, cmd->metal.render);
+    /* Starting a new render pass means we already flushed and no barrier is
+     * needed. */
+@@ -374,8 +476,7 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+       cs_start_render(cmd);
+    }
+ 
+-   assert(cmd->barrier.pending.after == 0u);
+-   assert(cmd->barrier.pending.before == 0u);
++   assert(!kk_cmd_has_pending_barrier(cmd));
+ 
+    return cmd->metal.render;
+ }
+@@ -388,7 +489,7 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+       kk_apply_attachment_store_ops(cmd, true);
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
+@@ -404,11 +505,11 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
+          cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
+       }
+ 
+-      kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute);
++      kk_cmd_flush_pending_barriers(cmd, cmd->metal.compute,
++                                    KK_EXPERIMENTAL(SPLIT_COMPUTE));
+    }
+ 
+-   assert(cmd->barrier.pending.after == 0u);
+-   assert(cmd->barrier.pending.before == 0u);
++   assert(KK_EXPERIMENTAL(SPLIT_COMPUTE) || !kk_cmd_has_pending_barrier(cmd));
+ 
+    return cmd->metal.compute;
+ }
+@@ -449,6 +550,46 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+    if (after_stages == 0u || before_stages == 0u)
+       return;
+ 
++   if (cmd->metal.compute && KK_EXPERIMENTAL(SPLIT_COMPUTE)) {
++      const enum mtl_stages compute_stages = MTL_STAGES_ALL_COMPUTE_ENCODER;
++      const enum mtl_stages used_stages =
++         mtl_compute_used_stages(cmd->metal.compute);
++
++      /* Render stages only wait for the compute work recorded so far here. For
++       * the render work, the next render encoder holds the barrier. */
++      const enum mtl_stages before_render = before_stages & ~compute_stages;
++      const enum mtl_stages after_compute = after_stages & compute_stages;
++      if (before_render) {
++         if (after_compute & used_stages)
++            mtl_barrier_after_stages(cmd->metal.compute, after_compute,
++                                     before_render,
++                                     kk_cmd_barrier_visibility(cmd));
++         else if (after_compute)
++            mtl_barrier_after_queue_stages(cmd->metal.compute, after_compute,
++                                           before_render,
++                                           kk_cmd_barrier_visibility(cmd));
++         kk_cmd_add_pending_barrier(cmd, after_stages & ~compute_stages,
++                                    before_render);
++         before_stages &= compute_stages;
++         if (before_stages == 0u)
++            return;
++      }
++
++      /* A barrier for render work that the encoder does not wait for yet would
++       * hold back the commands it already has. Continue in a new encoder. */
++      enum mtl_stages new_render_stages = 0u;
++      u_foreach_bit(i, (uint32_t)before_stages) {
++         uint index = mtl_stage_to_index((enum mtl_stages)(1u << i));
++         new_render_stages |= after_stages & ~compute_stages &
++                              cmd->barrier.needs_consumer_barrier[index];
++      }
++      if (used_stages && new_render_stages) {
++         cs_end(cmd);
++         kk_cmd_add_pending_barrier(cmd, after_stages, before_stages);
++         return;
++      }
++   }
++
+    if (cmd->metal.compute) {
+       enum mtl_stages used_stages = mtl_compute_used_stages(cmd->metal.compute);
+ 
+@@ -478,7 +619,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+           * and subsequent encoders. */
+          mtl_barrier_after_queue_stages(
+             cmd->metal.compute, consumer_after_stages, consumer_before_stages,
+-            MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++            kk_cmd_barrier_visibility(cmd));
+       }
+ 
+       if (producer_after_stages) {
+@@ -486,7 +627,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+           * encoders. */
+          mtl_barrier_after_stages(cmd->metal.compute, producer_after_stages,
+                                   before_stages,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+ 
+          if (before_stages & MTL_STAGES_ALL_COMPUTE_ENCODER) {
+             /* Make work from this encoder available for future commands in this
+@@ -500,8 +641,7 @@ kk_cmd_barrier(struct kk_cmd_buffer *cmd, enum mtl_stages after_stages,
+    } else {
+       /* Don't start a compute encoder for the barrier, let the next encoder
+        * flush it using a consumer barrier. */
+-      cmd->barrier.pending.before |= before_stages;
+-      cmd->barrier.pending.after |= after_stages;
++      kk_cmd_add_pending_barrier(cmd, after_stages, before_stages);
+    }
+ }
+ 
+@@ -553,9 +693,13 @@ flush_post_render_writes(struct kk_cmd_buffer *cmd)
+                                    struct libkk_imm_write))
+       return;
+ 
+-   cmd->barrier.pending.after |=
+-      MTL_STAGES_ALL_RENDER_ENCODER & kk_enabled_stages(dev);
+-   cmd->barrier.pending.before |= MTL_STAGE_DISPATCH;
++   kk_cmd_add_pending_barrier(cmd, MTL_STAGES_ALL_RENDER_ENCODER,
++                              MTL_STAGE_DISPATCH);
++
++   /* These writes make occlusion queries available. A barrier with device
++    * visibility does not write back the counters, so the CPU could see the
++    * query as available and still read the count from before. */
++   cmd->barrier.pending_alias |= MTL_STAGE_DISPATCH & kk_enabled_stages(dev);
+ 
+    util_dynarray_foreach(&cmd->post_render_writes, struct libkk_imm_write, w) {
+       libkk_write_u32(cmd, kk_grid_1d(1), true, (uint64_t)w->address, w->value);
+@@ -571,6 +715,10 @@ cs_end(struct kk_cmd_buffer *cmd)
+ 
+    /* Render first as it may open a compute encoder for post render writes. */
+    if (cmd->metal.render) {
++      /* The load and store actions count as fragment work, even without any
++       * draw. */
++      cmd->barrier.maybe_used |= MTL_STAGES_ALL_RENDER_ENCODER;
++      cmd->barrier.used |= MTL_STAGE_FRAGMENT;
+       end_encoder(cmd, cmd->metal.render);
+       cmd->metal.render = NULL;
+ 
+@@ -580,6 +728,10 @@ cs_end(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (cmd->metal.compute) {
++      const enum mtl_stages used = mtl_compute_used_stages(cmd->metal.compute);
++      cmd->barrier.maybe_used |= used;
++      cmd->barrier.used |= used;
++
+       end_encoder(cmd, cmd->metal.compute);
+       cmd->metal.compute = NULL;
+    }
+@@ -663,17 +815,70 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+ 
++   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+    enum mtl_stages after_stages = 0u;
+    enum mtl_stages before_stages = 0u;
+-   vk_dependency_info_to_mtl(pDependencyInfo, &after_stages, &before_stages,
+-                             dev->vk.enabled_features.conditionalRendering);
++   enum mtl_stages wait[10] = {0u};
++   enum mtl_stages chained_before[10];
++   memcpy(chained_before, cmd->barrier.chained_stages, sizeof(chained_before));
+ 
+-   enum mtl_stages enabled_stages = kk_enabled_stages(dev);
+-   after_stages &= enabled_stages;
+-   before_stages &= enabled_stages;
++   enum mtl_stages maybe_used = cmd->barrier.maybe_used;
++   enum mtl_stages used = cmd->barrier.used;
++   if (cmd->metal.render) {
++      maybe_used |= MTL_STAGES_ALL_RENDER_ENCODER;
++      used |= MTL_STAGE_FRAGMENT;
++   } else if (cmd->metal.compute) {
++      const enum mtl_stages open = mtl_compute_used_stages(cmd->metal.compute);
++      maybe_used |= open;
++      used |= open;
++   }
+ 
+-   after_stages |=
+-      kk_cmd_add_chained_barrier_stages(cmd, after_stages, before_stages);
++   const uint32_t barrier_count = pDependencyInfo->memoryBarrierCount +
++                                  pDependencyInfo->bufferMemoryBarrierCount +
++                                  pDependencyInfo->imageMemoryBarrierCount;
++   for (uint32_t i = 0u; i < barrier_count; i++) {
++      enum mtl_stages after, before;
++      bool indirect = false;
++      vk_dependency_info_barrier_to_mtl(
++         pDependencyInfo, i, &after, &before,
++         dev->vk.enabled_features.conditionalRendering,
++         KK_EXPERIMENTAL(LAZY_INDIRECT) ? &indirect : NULL);
++      cmd->barrier.indirect_draw |= indirect;
++      after &= enabled_stages;
++      before &= enabled_stages;
++
++      /* The barriers of one call do not chain with each other, so look up the
++       * chains as they were before it. */
++      enum mtl_stages chained = 0u;
++      u_foreach_bit(s, (uint32_t)after)
++         chained |= chained_before[mtl_stage_to_index((enum mtl_stages)(1u << s))];
++      after |= chained;
++
++      u_foreach_bit(s, (uint32_t)before) {
++         enum mtl_stages stage = (enum mtl_stages)(1u << s);
++         uint index = mtl_stage_to_index(stage);
++         wait[index] |= after;
++         cmd->barrier.chained_stages[index] |= after & ~stage;
++         cmd->barrier.external[index] |= after & ~used;
++         if (!(maybe_used & stage))
++            cmd->barrier.leading[index] |= after;
++      }
++      after_stages |= after;
++      before_stages |= before;
++   }
++
++   for (uint32_t i = 0u; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
++      const VkImageLayout old = pDependencyInfo->pImageMemoryBarriers[i].oldLayout;
++      cmd->barrier.alias |= old == VK_IMAGE_LAYOUT_UNDEFINED ||
++                            old == VK_IMAGE_LAYOUT_PREINITIALIZED;
++   }
++   if (cmd->barrier.alias) {
++      /* Consumer barriers that were already emitted may only have device
++       * visibility. */
++      for (uint32_t i = 0u; i < ARRAY_SIZE(cmd->barrier.needs_consumer_barrier);
++           i++)
++         cmd->barrier.needs_consumer_barrier[i] = MTL_STAGE_ALL;
++   }
+ 
+    /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
+     * barrier. To take advantage of this we need to remove the chaining of
+@@ -692,7 +897,7 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+          mtl_barrier_after_stages(cmd->metal.render,
+                                   after_stages | MTL_STAGE_FRAGMENT,
+                                   before_stages | MTL_STAGE_FRAGMENT,
+-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                                  kk_cmd_barrier_visibility(cmd));
+          cs_end(cmd);
+          cs_start_render(cmd);
+       } else {
+@@ -707,12 +912,15 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+              */
+             mtl_barrier_after_encoder_stages(
+                cmd->metal.render, after_stages, before_stages,
+-               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++               kk_cmd_barrier_visibility(cmd));
+          }
+       }
+    } else {
+-      kk_cmd_barrier(cmd, after_stages, before_stages);
++      while (next_barrier_group(enabled_stages, wait, 0u, &after_stages,
++                                &before_stages))
++         kk_cmd_barrier(cmd, after_stages, before_stages);
+    }
++   cmd->barrier.alias = false;
+ }
+ 
+ static void
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 514ed85cb29..1e878341274 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -281,18 +281,56 @@ struct kk_cmd_buffer {
+    bool submitted;
+ 
+    struct {
+-      struct {
+-         enum mtl_stages before;
+-         enum mtl_stages after;
+-      } pending;
++      /* Stages each consumer stage has to wait for, indexed by
++       * mtl_stage_to_index() of the consumer. The next encoder flushes it.
++       * Keeping the consumers apart matters for performance: merging
++       * (A -> B) and (C -> D) into (A | C -> B | D) also makes B wait for C
++       * and D wait for A. */
++      enum mtl_stages pending[10];
+       enum mtl_stages needs_consumer_barrier[10];
+       enum mtl_stages chained_stages[10];
++      /* The next indirect draw has to wait for earlier work. True at the start
++       * of a command buffer because earlier ones may hold the barrier. */
++      bool indirect_draw;
++      /* The barrier that is being recorded moves an image out of the undefined
++       * layout, so its memory may have belonged to another resource. */
++      bool alias;
++      /* Consumer stages of `pending` that wait for such a barrier. */
++      enum mtl_stages pending_alias;
++      /* Stages that may have run work in the encoders that ended so far, and
++       * those that did for sure. */
++      enum mtl_stages maybe_used;
++      enum mtl_stages used;
++      /* For each consumer stage, the producers it waits for before its first
++       * work in this command buffer. */
++      enum mtl_stages leading[10];
++      /* For each consumer stage, the producers of its barriers that had no
++       * work in this command buffer yet. Such a barrier may form a chain with
++       * the semaphore wait of the submission. */
++      enum mtl_stages external[10];
+    } barrier;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(kk_cmd_buffer, vk.base, VkCommandBuffer,
+                        VK_OBJECT_TYPE_COMMAND_BUFFER)
+ 
++/* Resource alias visibility is expensive: in a render encoder, a fragment to
++ * fragment barrier with it also holds back the vertex stage until all earlier
++ * fragment work is done. Device visibility keeps the vertex stage free. */
++static inline enum mtl_visibility_options
++kk_barrier_visibility(bool alias)
++{
++   return KK_EXPERIMENTAL(DEVICE_BARRIERS) && !alias
++             ? MTL_VISIBILITY_OPTION_DEVICE
++             : MTL_VISIBILITY_OPTION_RESOURCE_ALIAS;
++}
++
++static inline enum mtl_visibility_options
++kk_cmd_barrier_visibility(const struct kk_cmd_buffer *cmd)
++{
++   return kk_barrier_visibility(cmd->barrier.alias);
++}
++
+ extern const struct vk_command_buffer_ops kk_cmd_buffer_ops;
+ 
+ static inline struct kk_device *
+@@ -367,6 +405,11 @@ kk_cmd_barrier_chain_clear_stage(struct kk_cmd_buffer *cmd,
+    cmd->barrier.chained_stages[index] = 0u;
+ }
+ 
++/** Make `before_stages` of the next encoders wait for `after_stages`. */
++void kk_cmd_add_pending_barrier(struct kk_cmd_buffer *cmd,
++                                enum mtl_stages after_stages,
++                                enum mtl_stages before_stages);
++
+ /**
+  * Add `after_stages` to the mask of stages a future barrier, that waits for
+  * `before_stages` will also need to wait for.
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 011ce25c471..f295333e430 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -349,6 +349,15 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+       /* Render targets are always arrays */
+       mtl_render_pass_descriptor_set_render_target_array_length(
+          pass_descriptor, layer_count ? layer_count : 1u);
++
++      if (KK_EXPERIMENTAL(SMALL_TILES)) {
++         uint32_t color_targets = 0u;
++         for (uint32_t i = 0u; i < render->color_att_count; i++)
++            color_targets += render->color_att[i].iview != NULL;
++
++         if (color_targets >= 4u)
++            mtl_render_pass_descriptor_set_tile_size(pass_descriptor, 16u, 16u);
++      }
+    }
+ 
+    /* Check if we are rendering to the whole framebuffer. Required to understand
+@@ -369,8 +378,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+        * Metal does not.
+        * The render pass can also overlap with other work if that's outside
+        * the render area so we need a barrier for all stages unfortunately. */
+-      cmd->barrier.pending.after |= MTL_STAGE_ALL;
+-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
++      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_ALL, MTL_STAGE_FRAGMENT);
+    }
+ 
+    /* renderTargetWidth/Height doesn't seem to guarantee
+@@ -647,7 +655,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+        * some point which will make this barrier obsolete. */
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+    }
+ 
+    /* Clean up previous encoder */
+@@ -661,8 +669,7 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+ 
+    if (need_meta_resolve ||
+        (render->flags & VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT)) {
+-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
++      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
+    }
+ 
+    bool rendering_to_whole_framebuffer = render->rendering_to_whole_framebuffer;
+@@ -676,15 +683,13 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+       /* The render pass could overlap with other work as long as the render
+        * area doesn't overlap with read/writes from that work.
+        * We need a barrier in Metal. */
+-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+-      cmd->barrier.pending.before |= MTL_STAGE_ALL;
++      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_ALL);
+    }
+ 
+    struct kk_instance *instance = kk_physical_device_instance(
+       (struct kk_physical_device *)dev->vk.physical);
+    if (instance->drirc.misc.sync_render_passes) {
+-      cmd->barrier.pending.after |= MTL_STAGE_FRAGMENT;
+-      cmd->barrier.pending.before |= MTL_STAGE_FRAGMENT;
++      kk_cmd_add_pending_barrier(cmd, MTL_STAGE_FRAGMENT, MTL_STAGE_FRAGMENT);
+    }
+ }
+ 
+@@ -1014,7 +1019,7 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+ 
+       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                MTL_STAGE_FRAGMENT,
+-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++                               kk_cmd_barrier_visibility(cmd));
+       cs_end(cmd);
+       kk_cmd_buffer_dirty_all_gfx(cmd);
+       cmd->state.gfx.need_to_start_render_pass = true;
+@@ -1893,6 +1898,13 @@ kk_dispatch_draw(struct kk_cmd_buffer *cmd, struct kk_draw_data data)
+    mtl_render_encoder *enc = cs_get_render(cmd);
+ 
+    if (kk_grid_is_indirect(data.grid)) {
++      if (KK_EXPERIMENTAL(LAZY_INDIRECT) && cmd->barrier.indirect_draw) {
++         struct kk_device *dev = kk_cmd_buffer_device(cmd);
++         mtl_barrier_after_queue_stages(enc, kk_enabled_stages(dev),
++                                        MTL_STAGE_VERTEX,
++                                        kk_cmd_barrier_visibility(cmd));
++         cmd->barrier.indirect_draw = false;
++      }
+       if (data.index.el_size_B) {
+          struct kk_addr_range index_range =
+             kk_sanitize_index_range(cmd, data.index.gpu);
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 41084410180..edf6272a349 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -23,6 +23,24 @@ const struct debug_named_value experimental_flags[] = {
+    {"custom_border", KK_EXPERIMENTAL_CUSTOM_BORDER},
+    {"image_view_min_lod", KK_EXPERIMENTAL_IMAGE_VIEW_MIN_LOD},
+    {"optimize_e5b9g9r9", KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9},
++   {"unchecked_uniforms", KK_EXPERIMENTAL_UNCHECKED_UNIFORMS},
++   {"fast_minmax", KK_EXPERIMENTAL_FAST_MINMAX},
++   {"triangle_merge", KK_EXPERIMENTAL_TRIANGLE_MERGE},
++   {"lazy_indirect", KK_EXPERIMENTAL_LAZY_INDIRECT},
++   {"device_barriers", KK_EXPERIMENTAL_DEVICE_BARRIERS},
++   {"unchecked_writes", KK_EXPERIMENTAL_UNCHECKED_WRITES},
++   {"unchecked_reads", KK_EXPERIMENTAL_UNCHECKED_READS},
++   {"unchecked_vertex_reads", KK_EXPERIMENTAL_UNCHECKED_VERTEX_READS},
++   {"relaxed_math", KK_EXPERIMENTAL_RELAXED_MATH},
++   {"merge_loads", KK_EXPERIMENTAL_MERGE_LOADS},
++   {"small_ssbo_alignment", KK_EXPERIMENTAL_SMALL_SSBO_ALIGNMENT},
++   {"merge_uniforms", KK_EXPERIMENTAL_MERGE_UNIFORMS},
++   {"split_compute", KK_EXPERIMENTAL_SPLIT_COMPUTE},
++   {"queue_barriers", KK_EXPERIMENTAL_QUEUE_BARRIERS},
++   {"two_queues", KK_EXPERIMENTAL_TWO_QUEUES},
++   {"small_tiles", KK_EXPERIMENTAL_SMALL_TILES},
++   {"submit_priority", KK_EXPERIMENTAL_SUBMIT_PRIORITY},
++   {"texture_builtins", KK_EXPERIMENTAL_TEXTURE_BUILTINS},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index d29718a26a0..ccea3cd9adc 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -26,6 +26,53 @@ enum kk_experimental {
+    /* Using allowGPUOptimizedContents for this format causes
+     * vkCmdCopyImage() tests in CTS to fail, but it is otherwise usable */
+    KK_EXPERIMENTAL_OPTIMIZE_E5B9G9R9 = 1ull << 2,
++   /* Skip bounds checks on uniform buffer reads even if the application
++    * enabled robust buffer access */
++   KK_EXPERIMENTAL_UNCHECKED_UNIFORMS = 1ull << 3,
++   /* Let min/max return either zero for (-0, +0), as D3D allows */
++   KK_EXPERIMENTAL_FAST_MINMAX = 1ull << 4,
++   /* Let Metal merge the quads of neighbouring triangles */
++   KK_EXPERIMENTAL_TRIANGLE_MERGE = 1ull << 5,
++   /* Make only indirect draws wait for the producers of a barrier to the
++    * indirect command stage, not all later vertex work */
++   KK_EXPERIMENTAL_LAZY_INDIRECT = 1ull << 6,
++   /* Use resource alias visibility only for barriers that may hand memory from
++    * one resource to another */
++   KK_EXPERIMENTAL_DEVICE_BARRIERS = 1ull << 7,
++   /* Diagnostic: skip the bounds checks on storage buffer writes as well. An
++    * application that relies on dropped writes then corrupts memory. */
++   KK_EXPERIMENTAL_UNCHECKED_WRITES = 1ull << 8,
++   /* Skip the bounds checks on storage buffer reads as well. An application
++    * that reads past the end of a view then gets the contents of the next
++    * resource instead of zeros. */
++   KK_EXPERIMENTAL_UNCHECKED_READS = 1ull << 9,
++   /* The same, only in the stages before rasterization. Those checks cost the
++    * most, compute and fragment shaders keep theirs. */
++   KK_EXPERIMENTAL_UNCHECKED_VERTEX_READS = 1ull << 10,
++   /* Compile shaders in relaxed math mode with invariant positions */
++   KK_EXPERIMENTAL_RELAXED_MATH = 1ull << 11,
++   /* Merge neighbouring storage buffer loads. Metal does not do this itself */
++   KK_EXPERIMENTAL_MERGE_LOADS = 1ull << 12,
++   /* Accept storage buffer views at any 4 byte boundary */
++   KK_EXPERIMENTAL_SMALL_SSBO_ALIGNMENT = 1ull << 13,
++   /* Merge neighbouring loads from uniform buffers */
++   KK_EXPERIMENTAL_MERGE_UNIFORMS = 1ull << 14,
++   /* End a compute encoder where a later command has to wait for render work,
++    * and keep barriers between render stages out of compute encoders */
++   KK_EXPERIMENTAL_SPLIT_COMPUTE = 1ull << 15,
++   /* Turn the wait for a semaphore that the same queue signaled into a barrier
++    * for the stages that wait, instead of holding back the whole queue */
++   KK_EXPERIMENTAL_QUEUE_BARRIERS = 1ull << 16,
++   /* Expose two queues, each with its own Metal command queue */
++   KK_EXPERIMENTAL_TWO_QUEUES = 1ull << 17,
++   /* Use 16x16 tiles in passes with many color targets. Fragment work then
++    * spreads better over the cores than with the 32x32 tiles Metal picks */
++   KK_EXPERIMENTAL_SMALL_TILES = 1ull << 18,
++   /* Run threads that submit work at the highest quality of service class */
++   KK_EXPERIMENTAL_SUBMIT_PRIORITY = 1ull << 19,
++   /* Call the texture built-ins of the Metal compiler instead of the texture
++    * classes in the standard library, which take most of the compile time */
++   KK_EXPERIMENTAL_TEXTURE_BUILTINS = 1ull << 20,
+ };
+ 
+ extern enum kk_experimental kk_mesa_experimental_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 356c748711c..2765824b076 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -299,6 +299,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    dev->mtl_compiler_handle = kk_acquire_compiler(dev);
+    if (dev->mtl_compiler_handle == NULL)
+       goto fail_init;
++   dev->texture_builtins = kk_has_texture_builtins(dev);
+ 
+    /* We need to initialize the device residency set before any bo is created. */
+    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
+@@ -306,17 +307,22 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (dev->residency_set.handle == NULL)
+       goto fail_compiler;
+ 
+-   if (pCreateInfo->queueCreateInfoCount > 0) {
+-      result =
+-         kk_queue_init(dev, &dev->queue, &pCreateInfo->pQueueCreateInfos[0], 0);
+-      if (result != VK_SUCCESS)
+-         goto fail_vab_memory;
+-      dev->has_queue = true;
++   /* There is one queue family, so the queue index is the array index */
++   for (uint32_t i = 0u; i < pCreateInfo->queueCreateInfoCount; i++) {
++      const VkDeviceQueueCreateInfo *info = &pCreateInfo->pQueueCreateInfos[i];
++
++      for (uint32_t j = 0u; j < info->queueCount; j++) {
++         assert(dev->queue_count < KK_MAX_QUEUES);
++         result = kk_queue_init(dev, &dev->queues[dev->queue_count], info, j);
++         if (result != VK_SUCCESS)
++            goto fail_queues;
++         dev->queue_count++;
++      }
+    }
+ 
+    result = kk_device_init_meta(dev);
+    if (result != VK_SUCCESS)
+-      goto fail_mem_cache;
++      goto fail_queues;
+ 
+    result = kk_query_table_init(dev, &dev->occlusion_queries,
+                                 KK_MAX_OCCLUSION_QUERIES);
+@@ -346,12 +352,9 @@ fail_query_table:
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+ fail_meta:
+    kk_device_finish_meta(dev);
+-fail_mem_cache:
+-   if (dev->has_queue) {
+-      kk_queue_finish(dev, &dev->queue);
+-      dev->has_queue = false;
+-   }
+-fail_vab_memory:
++fail_queues:
++   while (dev->queue_count > 0u)
++      kk_queue_finish(dev, &dev->queues[--dev->queue_count]);
+    mtl_release(dev->residency_set.handle);
+    simple_mtx_destroy(&dev->residency_set.mutex);
+ fail_compiler:
+@@ -387,10 +390,8 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (dev->heap)
+       kk_destroy_bo(dev, dev->heap);
+ 
+-   if (dev->has_queue) {
+-      kk_queue_finish(dev, &dev->queue);
+-      dev->has_queue = false;
+-   }
++   while (dev->queue_count > 0u)
++      kk_queue_finish(dev, &dev->queues[--dev->queue_count]);
+ 
+    /* Release the residency set last once all BOs are released. */
+    mtl_release(dev->residency_set.handle);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 926e6903a1f..be5e9e134a6 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -82,6 +82,8 @@ struct kk_device {
+ 
+    mtl_device *mtl_handle;
+    mtl_compiler *mtl_compiler_handle;
++   /* The Metal compiler accepts msl_texture_builtins_probe */
++   bool texture_builtins;
+ 
+    /* Dispatch table exposed to the user. Required since we need to record all
+     * commands due to Metal limitations */
+@@ -96,8 +98,10 @@ struct kk_device {
+ 
+    struct kk_precompiled_cache precompiled_cache;
+ 
+-   bool has_queue;
+-   struct kk_queue queue;
++   /* Each queue has its own Metal command queue, so that applications can
++    * overlap work that does not depend on each other. */
++   uint32_t queue_count;
++   struct kk_queue queues[KK_MAX_QUEUES];
+ 
+    struct vk_meta_device meta;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 8651af30916..a35ab82b8b8 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -30,7 +30,7 @@ build_precompiled_shaders(struct kk_device *dev)
+ 
+       mtl_library *library = mtl_new_library(
+          dev->mtl_compiler_handle, msl, pdev->info.msl_version,
+-         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, false);
+       if (library == NULL)
+          goto fail;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+index 3b54ffddd8e..21bb073a60d 100644
+--- a/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
++++ b/src/kosmickrisp/vulkan/kk_nir_lower_descriptors.c
+@@ -787,8 +787,8 @@ kk_nir_lower_descriptors(nir_shader *nir,
+          rs->uniform_buffers !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
+          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED,
+-      .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
+-      .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
++      .ssbo_addr_format = kk_ssbo_addr_format(rs, nir->info.stage),
++      .ubo_addr_format = kk_ubo_addr_format(rs),
+    };
+ 
+    assert(set_layout_count <= KK_MAX_SETS);
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1ca726..7ee35401e3d 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -628,7 +628,8 @@ kk_get_device_properties(
+       .minMemoryMapAlignment = os_page_size,
+       .minTexelBufferOffsetAlignment = KK_MIN_TEXEL_BUFFER_ALIGNMENT,
+       .minUniformBufferOffsetAlignment = KK_MIN_UBO_ALIGNMENT,
+-      .minStorageBufferOffsetAlignment = KK_MIN_SSBO_ALIGNMENT,
++      .minStorageBufferOffsetAlignment =
++         KK_EXPERIMENTAL(SMALL_SSBO_ALIGNMENT) ? 4 : KK_MIN_SSBO_ALIGNMENT,
+       .minTexelOffset = -8,
+       .maxTexelOffset = 7,
+       .minTexelGatherOffset = -8,
+@@ -1230,7 +1231,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    pdev->queue_families[pdev->queue_family_count++] = (struct kk_queue_family){
+       .queue_flags =
+          VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+-      .queue_count = 1,
++      .queue_count = KK_EXPERIMENTAL(TWO_QUEUES) ? KK_MAX_QUEUES : 1u,
+    };
+    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318ffa0..4d60beb1a77 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -18,6 +18,10 @@
+ 
+ #include "vk_cmd_queue.h"
+ 
++#include "util/u_atomic.h"
++
++#include <pthread.h>
++
+ struct kk_commit_data {
+    struct kk_queue *queue;
+    struct kk_cmd_buffer *cmd;
+@@ -95,6 +99,15 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+ {
+    assert(kk_cmd_buffer_has_work(cmd));
+ 
++   /* Everything else waits for this thread, so do not let it end up on one of
++    * the efficiency cores behind less important work. */
++   static __thread bool priority_set = false;
++
++   if (KK_EXPERIMENTAL(SUBMIT_PRIORITY) && !priority_set) {
++      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++      priority_set = true;
++   }
++
+    mtl_commit_options *options = mtl_new_commit_options();
+    mtl_commit_options_add_feedback_handler(options, callback, user_data);
+ 
+@@ -103,9 +116,12 @@ kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+    mtl_release(options);
+ }
+ 
++/* Commits a command buffer that the queue owns. It repeats the commands of
++ * `cmd`, or without one it holds a barrier that makes all later work of the
++ * `barrier_before` stages wait for all earlier work on the queue. */
+ static VkResult
+-rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+-                               struct kk_cmd_buffer *cmd)
++record_and_commit_cmd_buffer(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
++                             enum mtl_stages barrier_before)
+ {
+    struct kk_device *dev = kk_queue_device(queue);
+    struct vk_command_buffer *vk_cmd = NULL;
+@@ -137,8 +153,12 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    if (result != VK_SUCCESS)
+       goto release;
+ 
+-   vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
+-                        &dev->vk.dispatch_table);
++   if (cmd != NULL)
++      vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
++                           &dev->vk.dispatch_table);
++   else
++      kk_cmd_add_pending_barrier(rerecord, kk_enabled_stages(dev),
++                                 barrier_before);
+ 
+    result = kk_EndCommandBuffer(rerecord_handle);
+    if (result != VK_SUCCESS)
+@@ -172,12 +192,56 @@ unlock:
+    return result;
+ }
+ 
++/* Adds the stages that the command buffers of this submission order behind
++ * `before` with a barrier that has no work in between. */
++static enum mtl_stages
++add_chained_stages(const struct vk_queue_submit *submit,
++                   enum mtl_stages enabled_stages, enum mtl_stages before)
++{
++   for (uint32_t i = 0u; i < submit->command_buffer_count; i++) {
++      const struct kk_cmd_buffer *cmd =
++         container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
++      enum mtl_stages previous;
++
++      do {
++         previous = before;
++         u_foreach_bit(s, (uint32_t)enabled_stages) {
++            enum mtl_stages stage = (enum mtl_stages)(1u << s);
++            if (cmd->barrier.external[mtl_stage_to_index(stage)] & before)
++               before |= stage;
++         }
++      } while (before != previous);
++   }
++   return before;
++}
++
++/* Returns whether the submission starts with a barrier that makes the `before`
++ * stages wait for all earlier work on the queue. */
++static bool
++starts_with_barrier(const struct vk_queue_submit *submit,
++                    enum mtl_stages enabled_stages, enum mtl_stages before)
++{
++   if (submit->command_buffer_count == 0u)
++      return false;
++
++   const struct kk_cmd_buffer *cmd =
++      container_of(submit->command_buffers[0], struct kk_cmd_buffer, vk);
++   u_foreach_bit(s, (uint32_t)before) {
++      const uint index = mtl_stage_to_index((enum mtl_stages)(1u << s));
++      if (enabled_stages & ~cmd->barrier.leading[index])
++         return false;
++   }
++   return true;
++}
++
+ static VkResult
+ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+    struct kk_queue *queue = container_of(vk_queue, struct kk_queue, vk);
+    struct kk_device *dev = kk_queue_device(queue);
+ 
++   enum mtl_stages barrier_before = 0u;
++
+    if (vk_queue_is_lost(&queue->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
+@@ -186,6 +250,22 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+         wait != end; ++wait) {
+       struct kk_sync_timeline *sync =
+          container_of(wait->sync, struct kk_sync_timeline, base);
++
++      /* Waiting for an event holds back all later work on the queue, of any
++       * stage. The work in front of a semaphore that this queue signals itself
++       * comes earlier in submission order, where a barrier can name the stages
++       * that wait. */
++      if (KK_EXPERIMENTAL(QUEUE_BARRIERS) &&
++          p_atomic_read(&sync->queue_value[queue->vk.index_in_family]) >=
++             wait->wait_value) {
++         if (mtl_shared_event_get_signaled_value(sync->mtl_handle) <
++             wait->wait_value)
++            barrier_before |= vk_pipeline_stages_to_mtl_stages(
++               wait->stage_mask, false,
++               dev->vk.enabled_features.conditionalRendering);
++         continue;
++      }
++
+       mtl_wait_for_event(queue->mtl_handle, sync->mtl_handle, wait->wait_value);
+    }
+ 
+@@ -194,6 +274,20 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+     * Otherwise, users are playing with fire. */
+    kk_device_make_resources_resident(dev);
+ 
++   barrier_before &= kk_enabled_stages(dev);
++   if (barrier_before) {
++      const enum mtl_stages enabled_stages = kk_enabled_stages(dev);
++
++      barrier_before =
++         add_chained_stages(submit, enabled_stages, barrier_before);
++      if (!starts_with_barrier(submit, enabled_stages, barrier_before)) {
++         VkResult result =
++            record_and_commit_cmd_buffer(queue, NULL, barrier_before);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++   }
++
+    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+       struct kk_cmd_buffer *cmd_buffer =
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+@@ -206,7 +300,7 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       /* Metal's command buffers are one time use, re-record multiple
+        * submissions. */
+       if (cmd_buffer->submitted) {
+-         VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
++         VkResult result = record_and_commit_cmd_buffer(queue, cmd_buffer, 0u);
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+@@ -229,6 +323,8 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+          container_of(signal->sync, struct kk_sync_timeline, base);
+       mtl_signal_event(queue->mtl_handle, sync->mtl_handle,
+                        signal->signal_value);
++      p_atomic_set(&sync->queue_value[queue->vk.index_in_family],
++                   signal->signal_value);
+    }
+ 
+    return VK_SUCCESS;
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index ddc9a3cb9c4..3615ce5f70e 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -18,6 +18,8 @@
+ 
+ #include "c11/threads.h"
+ 
++#define KK_MAX_QUEUES 2
++
+ struct kk_queue {
+    struct vk_queue vk;
+    struct mtl_command_queue *mtl_handle;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73d5b1..c2e813662e7 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -20,6 +20,7 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/ns_process_info.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include "kosmickrisp/compiler/msl_texture_builtins_probe.h"
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "nir_builder.h"
+@@ -50,18 +51,19 @@ static const struct vk_pipeline_robustness_state rs_all_supported = {
+ 
+ static struct spirv_to_nir_options
+ kk_get_spirv_options(struct vk_physical_device *vk_pdev,
+-                     UNUSED mesa_shader_stage stage,
++                     mesa_shader_stage stage,
+                      const struct vk_pipeline_robustness_state *rs)
+ {
+    if (KK_DEBUG(FORCE_ROBUSTNESS))
+       rs = &rs_all_supported;
+    return (struct spirv_to_nir_options){
+       .environment = NIR_SPIRV_VULKAN,
+-      .ssbo_addr_format = kk_buffer_addr_format(rs->storage_buffers),
++      .ssbo_addr_format = kk_ssbo_addr_format(rs, stage),
+       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+-      .ubo_addr_format = kk_buffer_addr_format(rs->uniform_buffers),
++      .ubo_addr_format = kk_ubo_addr_format(rs),
+       .shared_addr_format = nir_address_format_32bit_offset,
+-      .min_ssbo_alignment = KK_MIN_SSBO_ALIGNMENT,
++      .min_ssbo_alignment =
++         KK_EXPERIMENTAL(SMALL_SSBO_ALIGNMENT) ? 4 : KK_MIN_SSBO_ALIGNMENT,
+       .min_ubo_alignment = KK_MIN_UBO_ALIGNMENT,
+    };
+ }
+@@ -559,8 +561,13 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+ 
+    NIR_PASS(_, nir, msl_nir_fs_io_types);
+ 
++   /* A sample mask that keeps every sample of the pipeline is no mask. D3D
++    * translation layers set the mask to BITFIELD_MASK(samples), and the
++    * emulation costs a sample ID read and a discard in every shader. */
++   const uint32_t all_samples =
++      state->ms ? BITFIELD_MASK(state->ms->rasterization_samples) : 0u;
+    if (state->ms && state->ms->rasterization_samples &&
+-       state->ms->sample_mask != UINT16_MAX) {
++       (state->ms->sample_mask & all_samples) != all_samples) {
+ 
+       /* KK_WORKAROUND_7 */
+       if (!(pdev->settings.disabled_workarounds & BITFIELD64_BIT(7))) {
+@@ -579,8 +586,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+    }
+    /* Check https://github.com/KhronosGroup/Vulkan-Portability/issues/54 for
+     * explanation on why we need this. */
+-   else if (nir->info.fs.needs_full_quad_helper_invocations ||
+-            nir->info.fs.needs_coarse_quad_helper_invocations) {
++   else if (!KK_EXPERIMENTAL(TRIANGLE_MERGE) &&
++            (nir->info.fs.needs_full_quad_helper_invocations ||
++             nir->info.fs.needs_coarse_quad_helper_invocations)) {
+       struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+       /* Metal by default merges triangles which results in incorrect edges, see
+@@ -689,6 +697,102 @@ kk_fs_needs_forced_depth_write(const nir_shader *nir,
+                                           indices_known);
+ }
+ 
++/* Direct3D drops writes outside of a view, and applications rely on it: a
++ * compute shader that handles N elements in groups of 32 may write up to 31
++ * elements past the end of its buffer. Unchecked, those writes land in the
++ * next resource. Both address formats have the same layout, so this lowers
++ * only the writes with a bounds check and leaves the reads to the caller. */
++static bool
++kk_lower_checked_ssbo_writes(nir_builder *b, nir_intrinsic_instr *intrin,
++                             UNUSED void *data)
++{
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_store_deref:
++   case nir_intrinsic_deref_atomic:
++   case nir_intrinsic_deref_atomic_swap:
++      break;
++   default:
++      return false;
++   }
++
++   if (!nir_deref_mode_is(nir_src_as_deref(intrin->src[0]), nir_var_mem_ssbo))
++      return false;
++
++   nir_lower_explicit_io_instr(b, intrin, intrin->src[0].ssa,
++                               nir_address_format_64bit_bounded_global);
++   return true;
++}
++
++/* Compilers for HLSL and D3D bytecode read structures one 32-bit component at
++ * a time, and Metal does not merge those loads. Packed Metal vectors only need
++ * the alignment of one component. The bytes of a hole lie between two loads
++ * that the shader does anyway, so reading them is safe, and a uniform vector
++ * with an unused component still costs one load. */
++static bool
++kk_should_merge_load(unsigned align_mul, unsigned align_offset,
++                     unsigned bit_size, unsigned num_components,
++                     int64_t hole_size, nir_intrinsic_instr *low,
++                     UNUSED nir_intrinsic_instr *high, UNUSED void *data)
++{
++   if (low->intrinsic != nir_intrinsic_load_deref || bit_size != 32 ||
++       num_components > 4 || nir_combined_align(align_mul, align_offset) < 4)
++      return false;
++
++   const bool is_ubo =
++      nir_deref_mode_is(nir_src_as_deref(low->src[0]), nir_var_mem_ubo);
++   return hole_size <= (is_ubo ? 8 : 0);
++}
++
++/* A merged load that straddles the end of the buffer still has to return the
++ * components in front of the end. Load the vector if all of it lies inside the
++ * buffer, otherwise check each component. */
++static bool
++kk_lower_checked_vector_loads(nir_builder *b, nir_intrinsic_instr *intrin,
++                              void *data)
++{
++   const nir_variable_mode *modes = data;
++
++   if (intrin->intrinsic != nir_intrinsic_load_deref ||
++       intrin->def.num_components == 1 || intrin->def.bit_size != 32 ||
++       !nir_deref_mode_must_be(nir_src_as_deref(intrin->src[0]), *modes))
++      return false;
++
++   const unsigned num_components = intrin->def.num_components;
++   const enum gl_access_qualifier access = nir_intrinsic_access(intrin);
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   /* nir_address_format_64bit_bounded_global: address, size, offset */
++   nir_def *addr = intrin->src[0].ssa;
++   nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2));
++   nir_def *size = nir_channel(b, addr, 2);
++   nir_def *offset = nir_channel(b, addr, 3);
++   nir_def *zero = nir_imm_int(b, 0);
++
++   nir_def *last = nir_usub_sat(b, size, nir_imm_int(b, num_components * 4 - 1));
++   nir_def *parts[NIR_MAX_VEC_COMPONENTS];
++
++   nir_push_if(b, nir_ult(b, offset, last));
++   nir_def *whole = nir_load_global(
++      b, num_components, 32, nir_iadd(b, base, nir_u2u64(b, offset)),
++      .access = access, .align_mul = 4);
++   nir_push_else(b, NULL);
++   for (unsigned i = 0; i < num_components; i++) {
++      nir_def *part_offset = nir_iadd_imm(b, offset, i * 4);
++      nir_push_if(b, nir_ult(b, nir_iadd_imm(b, part_offset, 3), size));
++      nir_def *part =
++         nir_load_global(b, 1, 32, nir_iadd(b, base, nir_u2u64(b, part_offset)),
++                         .access = access, .align_mul = 4);
++      nir_pop_if(b, NULL);
++      parts[i] = nir_if_phi(b, part, zero);
++   }
++   nir_def *pieces = nir_vec(b, parts, num_components);
++   nir_pop_if(b, NULL);
++
++   nir_def_replace(&intrin->def, nir_if_phi(b, whole, pieces));
++   return true;
++}
++
+ static void
+ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+              const struct vk_pipeline_robustness_state *rs,
+@@ -750,10 +854,40 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global);
++   if (KK_EXPERIMENTAL(MERGE_LOADS) || KK_EXPERIMENTAL(MERGE_UNIFORMS)) {
++      const nir_load_store_vectorize_options merge_options = {
++         .callback = kk_should_merge_load,
++         .modes = (KK_EXPERIMENTAL(MERGE_LOADS) ? nir_var_mem_ssbo : 0) |
++                  (KK_EXPERIMENTAL(MERGE_UNIFORMS) ? nir_var_mem_ubo : 0),
++      };
++      NIR_PASS(_, nir, nir_opt_copy_prop);
++      NIR_PASS(_, nir, nir_opt_constant_folding);
++      NIR_PASS(_, nir, nir_opt_cse);
++      NIR_PASS(_, nir, nir_opt_dce);
++      NIR_PASS(_, nir, nir_opt_load_store_vectorize, &merge_options);
++
++      nir_variable_mode checked_modes = 0;
++      if (kk_ssbo_addr_format(rs, nir->info.stage) ==
++          nir_address_format_64bit_bounded_global)
++         checked_modes |= nir_var_mem_ssbo;
++      if (kk_ubo_addr_format(rs) == nir_address_format_64bit_bounded_global)
++         checked_modes |= nir_var_mem_ubo;
++      checked_modes &= merge_options.modes;
++
++      if (checked_modes)
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass,
++                  kk_lower_checked_vector_loads, nir_metadata_none,
++                  &checked_modes);
++   }
++   if (kk_unchecked_ssbo_reads(nir->info.stage) &&
++       !KK_EXPERIMENTAL(UNCHECKED_WRITES) &&
++       rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, kk_lower_checked_ssbo_writes,
++               nir_metadata_none, NULL);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+-            kk_buffer_addr_format(rs->storage_buffers));
++            kk_ssbo_addr_format(rs, nir->info.stage));
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+-            kk_buffer_addr_format(rs->uniform_buffers));
++            kk_ubo_addr_format(rs));
+ 
+    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+             type_size_vec4,
+@@ -1001,7 +1135,7 @@ kk_nir_lower_vertex_id_zero_base(struct nir_shader *nir)
+ 
+ /* Consumes nir */
+ static void
+-kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
++kk_compile_msl(struct kk_device *dev, nir_shader *nir,
+                const struct vk_graphics_pipeline_state *state,
+                struct msl_compile_data *data, const bool apply_wa19)
+ {
+@@ -1012,7 +1146,11 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+ 
+    struct nir_to_msl_options translate_options = {
+       .mem_ctx = NULL,
+-      .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .disabled_workarounds =
++         kk_device_physical(dev)->settings.disabled_workarounds,
++      .fast_minmax = KK_EXPERIMENTAL(FAST_MINMAX),
++      .relaxed_math = KK_EXPERIMENTAL(RELAXED_MATH),
++      .texture_builtins = dev->texture_builtins,
+    };
+ 
+    if (!apply_wa19)
+@@ -1062,7 +1200,6 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+                   struct kk_shader **shader_out, bool apply_wa19)
+ {
+    assert(nir->info.io_lowered && "nir must have lowered io");
+-   struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    struct kk_shader *shader;
+    VkResult result = VK_SUCCESS;
+@@ -1170,7 +1307,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+       nir->xfb_info = NULL;
+-      kk_compile_msl(pdev, nir, state, &shader->gs_main, apply_wa19);
++      kk_compile_msl(dev, nir, state, &shader->gs_main, apply_wa19);
+ 
+       /* From here on, nir is the rasterization VS of the GS */
+       nir = rast;
+@@ -1189,7 +1326,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+    /* KK_WORKAROUND_19 Only the stage that feeds geometry will be dispatched
+     * through the buggy Metal entry point. */
+    apply_wa19 &= next_stage == MESA_SHADER_GEOMETRY;
+-   kk_compile_msl(pdev, nir, state, &shader->msl_data[stage], apply_wa19);
++   kk_compile_msl(dev, nir, state, &shader->msl_data[stage], apply_wa19);
+ 
+    *shader_out = shader;
+ 
+@@ -1287,17 +1424,42 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+    return nir;
+ }
+ 
++static mtl_library *
++kk_compile_library(struct kk_device *device, const char *code,
++                   bool writes_position)
++{
++   const bool relaxed = KK_EXPERIMENTAL(RELAXED_MATH);
++   return mtl_new_library(
++      device->mtl_compiler_handle, code,
++      kk_device_physical(device)->info.msl_version,
++      relaxed ? MTL_MATH_MODE_RELAXED : MTL_MATH_MODE_FAST,
++      MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST, relaxed && writes_position);
++}
++
++bool
++kk_has_texture_builtins(struct kk_device *dev)
++{
++   if (!KK_EXPERIMENTAL(TEXTURE_BUILTINS))
++      return false;
++
++   mtl_library *library =
++      kk_compile_library(dev, msl_texture_builtins_probe, false);
++   if (library == NULL) {
++      mesa_logw("No texture built-ins, shaders will take longer to compile");
++      return false;
++   }
++
++   mtl_release(library);
++   return true;
++}
++
+ static VkResult
+ kk_compile_compute_pipeline(struct kk_device *device,
+                             const struct msl_compile_data *data,
+                             uint32_t local_size_threads,
+                             mtl_compute_pipeline_state **pipe)
+ {
+-   struct kk_physical_device *pdev = kk_device_physical(device);
+-
+-   mtl_library *library = mtl_new_library(
+-      device->mtl_compiler_handle, data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *library = kk_compile_library(device, data->code, false);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1568,9 +1730,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    }
+ 
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+-   mtl_library *vertex_library = mtl_new_library(
+-      device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *vertex_library =
++      kk_compile_library(device, vs_data->code, true);
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1579,9 +1740,8 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+                                           vs_data->entrypoint_name);
+ 
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+-   mtl_library *fragment_library = mtl_new_library(
+-      device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   mtl_library *fragment_library =
++      kk_compile_library(device, fs_data->code, false);
+    if (fragment_library == NULL) {
+       result = VK_ERROR_INVALID_SHADER_NV;
+       goto destroy_vertex;
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index b6039438e5c..c21dfda038d 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -8,6 +8,7 @@
+ #ifndef KK_SHADER_H
+ #define KK_SHADER_H 1
+ 
++#include "kk_debug.h"
+ #include "kk_device_memory.h"
+ #include "kk_private.h"
+ 
+@@ -15,6 +16,7 @@
+ 
+ #include "poly/nir/poly_nir.h"
+ 
++#include "vk_pipeline.h"
+ #include "vk_pipeline_cache.h"
+ 
+ #include "vk_shader.h"
+@@ -167,6 +169,33 @@ kk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
+    }
+ }
+ 
++static inline nir_address_format
++kk_ubo_addr_format(const struct vk_pipeline_robustness_state *rs)
++{
++   return kk_buffer_addr_format(
++      KK_EXPERIMENTAL(UNCHECKED_UNIFORMS)
++         ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED
++         : rs->uniform_buffers);
++}
++
++static inline bool
++kk_unchecked_ssbo_reads(mesa_shader_stage stage)
++{
++   return KK_EXPERIMENTAL(UNCHECKED_READS) ||
++          (KK_EXPERIMENTAL(UNCHECKED_VERTEX_READS) &&
++           stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE);
++}
++
++static inline nir_address_format
++kk_ssbo_addr_format(const struct vk_pipeline_robustness_state *rs,
++                    mesa_shader_stage stage)
++{
++   return kk_buffer_addr_format(
++      kk_unchecked_ssbo_reads(stage)
++         ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED
++         : rs->storage_buffers);
++}
++
+ bool
+ kk_nir_lower_descriptors(nir_shader *nir,
+                          const struct vk_pipeline_robustness_state *rs,
+@@ -190,6 +219,10 @@ bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+ bool kk_nir_lower_custom_border(nir_shader *nir);
+ bool kk_nir_lower_image_view_min_lod(nir_shader *nir);
+ 
++/* True if the Metal compiler accepts every texture built-in that the compiler
++ * can emit. Needs the Metal compiler of the device. */
++bool kk_has_texture_builtins(struct kk_device *dev);
++
+ VkResult kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+                                const VkAllocationCallbacks *alloc,
+                                struct kk_shader **shader_out);
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index f44200c379e..f8e972aa984 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -20,6 +20,7 @@ kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    timeline->mtl_handle = mtl_new_shared_event(dev->mtl_handle);
+    mtl_shared_event_set_signaled_value(timeline->mtl_handle, initial_value);
++   memset(timeline->queue_value, 0, sizeof(timeline->queue_value));
+ 
+    return VK_SUCCESS;
+ }
+@@ -60,6 +61,12 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+ 
++   /* Reading the value takes a few nanoseconds. Metal enters the kernel for
++    * every wait that is not satisfied yet, even with a timeout of zero, which
++    * takes about 11 us and adds up for applications that poll their fences. */
++   if (mtl_shared_event_get_signaled_value(timeline->mtl_handle) >= wait_value)
++      return VK_SUCCESS;
++
+    /* abs_timeout_ns is the point in time when we should stop waiting, not the
+     * absolute time in ns. Therefore, we need to compute the delta from now to
+     * when we should stop waiting and convert to ms for Metal to be happy
+@@ -75,6 +82,9 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+ 
+       timeout_ms =
+          (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
++
++      if (timeout_ms == 0)
++         return VK_TIMEOUT;
+    }
+    int completed = mtl_shared_event_wait_until_signaled_value(
+       timeline->mtl_handle, wait_value, timeout_ms);
+diff --git a/src/kosmickrisp/vulkan/kk_sync.h b/src/kosmickrisp/vulkan/kk_sync.h
+index da4f149918d..cc97bc9f54c 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.h
++++ b/src/kosmickrisp/vulkan/kk_sync.h
+@@ -11,11 +11,14 @@
+ 
+ #include "vk_sync.h"
+ 
+-struct kk_queue;
++#include "kk_queue.h"
+ 
+ struct kk_sync_timeline {
+    struct vk_sync base;
+    mtl_shared_event *mtl_handle;
++   /* Newest value that each queue was told to signal, whether the GPU has got
++    * there or not. */
++   uint64_t queue_value[KK_MAX_QUEUES];
+ };
+ 
+ extern const struct vk_sync_type kk_sync_type;
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index d86376656ef..5ef14c55f97 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -94,8 +94,8 @@ static void *
+ kk_get_mtl4_command_queue(VkDevice device)
+ {
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   if (dev->has_queue) {
+-      return dev->queue.mtl_handle;
++   if (dev->queue_count > 0u) {
++      return dev->queues[0].mtl_handle;
+    }
+ 
+    return NULL;
+@@ -104,12 +104,11 @@ kk_get_mtl4_command_queue(VkDevice device)
+ static struct vk_queue *
+ kk_get_blit_queue(VkDevice device)
+ {
+-   /* We only have one queue, so just return that one. */
+    VK_FROM_HANDLE(kk_device, dev, device);
+-   if (!dev->has_queue)
++   if (dev->queue_count == 0u)
+       return NULL;
+ 
+-   return &dev->queue.vk;
++   return &dev->queues[0].vk;
+ }
+ 
+ VkResult
+-- 
+2.43.0
+

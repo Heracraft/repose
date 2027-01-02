@@ -254,7 +254,8 @@ func TestEmailTemplate(t *testing.T) {
 	for _, want := range []string{
 		"todo-app: claude finished",
 		"ran tests, 3 failures fixed",
-		"repose attach --project todo-app",
+		"Open in Workspace: https://repose.run/workspace/todo-app",
+		"repose attach todo-app",
 		"https://api.repose.run/v1/notify/unsubscribe?token=abc.def",
 	} {
 		if !strings.Contains(gotBody, want) {

@@ -1,4 +1,9 @@
+{{define "preheader"}}{{if .P.Has "position"}}Number {{.P.Num "position"}} in line. {{end}}We email you when a seat opens.{{end}}
 {{define "heading"}}{{if .P.Has "position"}}You're number {{.P.Num "position"}} on the waitlist{{else}}You're on the waitlist{{end}}{{end}}
-{{define "body"}}We email you when a seat is yours. You then have 72 hours to choose a plan. If you don't, the seat goes to the next person and you're off the waitlist until you join again.{{end}}
-{{define "link_label"}}Your place{{end}}
+{{define "body"}}We email you when a seat opens. You then have 72 hours to choose a plan before the seat goes to the next person.
+
+Have a Mac mini or Linux server? You can add your own hardware now with 14 days free and no waitlist.{{end}}
+{{define "link_label"}}Check your place{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}
+{{define "secondary_label"}}Add your own hardware{{end}}
+{{define "secondary_url"}}{{.Dashboard}}/hosts{{end}}

@@ -89,12 +89,22 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 	defer cancel()
 	renewed := false
 	probedEarly := false
+	rerouted := false
 	backoff := r.interval
 	if backoff <= 0 {
 		backoff = reattachInterval
 	}
 	maxBackoff := backoff * 5
 	for {
+		if !rerouted && r.slug != "" && r.target.Args != nil {
+			rerouted = true
+			// A dropped attach on an owned host often means the laptop moved
+			// between home Wi-Fi and cellular: force a fresh LAN/VPN probe so
+			// reconnect flips routes immediately instead of stalling on a dead LAN IP (I-3042).
+			if sd, err := sshDir(); err == nil {
+				_, _ = refreshProjectLocalRoute(ctx, sd, r.slug, true)
+			}
+		}
 		res := make(chan error, 1)
 		go func() { res <- r.probe(ctx) }()
 		var err error

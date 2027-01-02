@@ -1,0 +1,1484 @@
+# Mesa guest libvulkan_gfxstream.so lock-free ring and fast descriptor patch (DECISIONS I-3044).
+# Base: Repose arm64 Mesa gfxstream guest tree (Mesa df1275b + submit lock fix).
+#
+# Replaces alternating mode-3 drains with continuous mode-1 FIFO queueing
+# (AddressSpaceStream::writeQueued), moves descriptor set updates off the
+# global lock with inline element-0 storage and direct wire-format commits,
+# caches idle VkBufferView handles per buffer, and removes MESA_TRACE_SCOPE
+# formatting overhead when no tracing backend is built.
+# SPDX-License-Identifier: MIT
+
+diff --git a/src/gfxstream/codegen/scripts/cereal/functable.py b/src/gfxstream/codegen/scripts/cereal/functable.py
+index a9fa008..bcbc4a5 100644
+--- a/src/gfxstream/codegen/scripts/cereal/functable.py
++++ b/src/gfxstream/codegen/scripts/cereal/functable.py
+@@ -26,6 +26,8 @@ RESOURCE_TRACKER_ENTRIES = [
+     "vkBindBufferMemory2KHR",
+     "vkCreateBuffer",
+     "vkDestroyBuffer",
++    "vkCreateBufferView",
++    "vkDestroyBufferView",
+     "vkGetBufferMemoryRequirements",
+     "vkGetBufferMemoryRequirements2",
+     "vkGetPhysicalDeviceProperties2",
+diff --git a/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp b/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
+index e801393..a17c5a7 100644
+--- a/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
++++ b/src/gfxstream/guest/GoldfishAddressSpace/AddressSpaceStream.cpp
+@@ -10,6 +10,8 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
++
+ #include "VirtGpu.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
+@@ -215,131 +217,77 @@ const unsigned char* AddressSpaceStream::read(void* buf, size_t* inout_len) {
+     return (const unsigned char*)dst;
+ }
+ 
+-int AddressSpaceStream::writeFully(const void* buf, size_t size) {
+-    MESA_TRACE_SCOPE("writeFully");
+-    ensureType3Finished();
+-    ensureType1Finished();
+-
+-    m_context.ring_config->transfer_size = size;
+-    m_context.ring_config->transfer_mode = 3;
+-
+-    size_t sent = 0;
+-    size_t preferredChunkSize = m_writeBufferSize / 4;
+-    size_t chunkSize = size < preferredChunkSize ? size : preferredChunkSize;
+-    const uint8_t* bufferBytes = (const uint8_t*)buf;
+-
+-    bool hostPinged = false;
+-    while (sent < size) {
+-        size_t remaining = size - sent;
+-        size_t sendThisTime = remaining < chunkSize ? remaining : chunkSize;
+-
+-        long sentChunks = ring_buffer_view_write(m_context.to_host_large_xfer.ring,
+-                                                 &m_context.to_host_large_xfer.view,
+-                                                 bufferBytes + sent, sendThisTime, 1);
+-
+-        if (!hostPinged && *(m_context.host_state) != ASG_HOST_STATE_CAN_CONSUME &&
+-            *(m_context.host_state) != ASG_HOST_STATE_RENDERING) {
+-            notifyAvailable();
+-            hostPinged = true;
+-        }
+-
+-        if (sentChunks == 0) {
+-            ring_buffer_yield();
+-            backoff();
+-        }
+-
+-        sent += sentChunks * sendThisTime;
+-
+-        if (isInError()) {
+-            return -1;
+-        }
++void AddressSpaceStream::wakeSleepingHost(bool* pinged, uint32_t waits) {
++    uint32_t hostState = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
++    if (hostState == ASG_HOST_STATE_CAN_CONSUME || hostState == ASG_HOST_STATE_RENDERING) {
++        *pinged = false;
++        return;
+     }
+-
+-    bool isRenderingAfter =
+-        ASG_HOST_STATE_RENDERING == __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
+-
+-    if (!isRenderingAfter) {
++    // One ping wakes the host. Repeat it while waiting, in case the host woke, drained the ring and
++    // went back to sleep between two looks at its state.
++    if (!*pinged || (waits & 255) == 255) {
++        *pinged = true;
+         notifyAvailable();
+     }
+-
+-    ensureType3Finished();
+-
+-    resetBackoff();
+-    m_context.ring_config->transfer_mode = 1;
+-    m_written += size;
+-
+-    float mb = (float)m_written / 1048576.0f;
+-    if (mb > 100.0f) {
+-        mesa_logd("%s: %f mb in %d notifs. %f mb/notif\n", __func__, mb, m_notifs,
+-                  m_notifs ? mb / (float)m_notifs : 0.0f);
+-        m_notifs = 0;
+-        m_written = 0;
+-    }
+-    return 0;
+ }
+ 
+-int AddressSpaceStream::writeFullyAsync(const void* buf, size_t size) {
+-    MESA_TRACE_SCOPE("writeFullyAsync");
++// Queues |buf| behind everything the host has not consumed yet, as ordinary write buffer steps.
++//
++// Transfer mode 3 can only start once the host has drained the ring, and the next packet has to wait
++// for it to end, so with large packets the guest and the host take turns instead of overlapping.
++// Staying in mode 1 keeps a single FIFO and lets the host lag by up to the whole write buffer.
++int AddressSpaceStream::writeQueued(const void* buf, size_t size) {
++    MESA_TRACE_SCOPE("writeQueued");
+     ensureType3Finished();
+-    ensureType1Finished();
+-
+-    __atomic_store_n(&m_context.ring_config->transfer_size, size, __ATOMIC_RELEASE);
+-    m_context.ring_config->transfer_mode = 3;
+-
+-    size_t sent = 0;
+-    size_t preferredChunkSize = m_writeBufferSize / 2;
+-    size_t chunkSize = size < preferredChunkSize ? size : preferredChunkSize;
+-    const uint8_t* bufferBytes = (const uint8_t*)buf;
+-
+-    bool pingedHost = false;
+ 
+-    while (sent < size) {
+-        size_t remaining = size - sent;
+-        size_t sendThisTime = remaining < chunkSize ? remaining : chunkSize;
++    const uint8_t* src = static_cast<const uint8_t*>(buf);
++    const uint32_t xferSize = sizeof(struct asg_type1_xfer);
++    const uint32_t steps = m_writeBufferSize / m_writeStep;
++    const uint32_t maxOutstanding = (steps > 1 ? steps - 1 : 1) * xferSize;
++    bool pinged = false;
+ 
+-        long sentChunks = ring_buffer_view_write(m_context.to_host_large_xfer.ring,
+-                                                 &m_context.to_host_large_xfer.view,
+-                                                 bufferBytes + sent, sendThisTime, 1);
+-
+-        uint32_t hostState = __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
+-
+-        if (!pingedHost && hostState != ASG_HOST_STATE_CAN_CONSUME &&
+-            hostState != ASG_HOST_STATE_RENDERING) {
+-            pingedHost = true;
+-            notifyAvailable();
+-        }
++    m_written += size;
+ 
+-        if (sentChunks == 0) {
++    while (size > 0) {
++        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(size, m_writeStep));
++        // At most steps - 1 other steps are outstanding, so the one at m_writeStart is free.
++        memcpy(m_writeStart, src, chunk);
++
++        struct asg_type1_xfer xfer = {
++            static_cast<uint32_t>(m_writeStart - m_buf),
++            chunk,
++        };
++        uint32_t waits = 0;
++        while (ring_buffer_available_read(m_context.to_host, 0) >= maxOutstanding ||
++               ring_buffer_write(m_context.to_host, &xfer, xferSize, 1) != 1) {
++            wakeSleepingHost(&pinged, waits++);
+             ring_buffer_yield();
+             backoff();
++            if (isInError()) return -1;
+         }
++        if (waits) resetBackoff();
++        wakeSleepingHost(&pinged, 0);
+ 
+-        sent += sentChunks * sendThisTime;
+-
+-        if (isInError()) {
+-            return -1;
+-        }
++        advanceWrite();
++        src += chunk;
++        size -= chunk;
+     }
+ 
+-    bool isRenderingAfter =
+-        ASG_HOST_STATE_RENDERING == __atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE);
+-
+-    if (!isRenderingAfter) {
++    // The host may have looked at the ring just before the last write and be about to sleep.
++    if (__atomic_load_n(m_context.host_state, __ATOMIC_ACQUIRE) != ASG_HOST_STATE_RENDERING) {
+         notifyAvailable();
+     }
++    return 0;
++}
+ 
+-    resetBackoff();
+-    m_context.ring_config->transfer_mode = 1;
+-    m_written += size;
++int AddressSpaceStream::writeFully(const void* buf, size_t size) {
++    MESA_TRACE_SCOPE("writeFully");
++    return writeQueued(buf, size);
++}
+ 
+-    float mb = (float)m_written / 1048576.0f;
+-    if (mb > 100.0f) {
+-        mesa_logd("%s: %f mb in %d notifs. %f mb/notif\n", __func__, mb, m_notifs,
+-                  m_notifs ? mb / (float)m_notifs : 0.0f);
+-        m_notifs = 0;
+-        m_written = 0;
+-    }
+-    return 0;
++int AddressSpaceStream::writeFullyAsync(const void* buf, size_t size) {
++    MESA_TRACE_SCOPE("writeFullyAsync");
++    return writeQueued(buf, size);
+ }
+ 
+ const unsigned char* AddressSpaceStream::commitBufferAndReadFully(size_t writeSize,
+diff --git a/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h b/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h
+index 9c6f6f4..6cbd1db 100644
+--- a/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h
++++ b/src/gfxstream/guest/GoldfishAddressSpace/include/AddressSpaceStream.h
+@@ -43,6 +43,8 @@ class AddressSpaceStream : public IOStream {
+     void ensureType1Finished();
+     void ensureType3Finished();
+     int type1Write(uint32_t offset, size_t size);
++    int writeQueued(const void* buf, size_t size);
++    void wakeSleepingHost(bool* pinged, uint32_t waits);
+ 
+     void backoff();
+     void resetBackoff();
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index c122f03..0ce8571 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -882,6 +882,10 @@ void gfxstream_vk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWrite
+                                        uint32_t descriptorCopyCount,
+                                        const VkCopyDescriptorSet* pDescriptorCopies) {
+     MESA_TRACE_SCOPE("vkUpdateDescriptorSets");
++    if (gfxstream::vk::ResourceTracker::get()->updateDescriptorSetsInGuest(
++            descriptorWriteCount, pDescriptorWrites, descriptorCopyCount, pDescriptorCopies)) {
++        return;
++    }
+     {
+         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+         std::vector<std::vector<VkDescriptorBufferInfo>> descriptorBufferInfoStorage;
+diff --git a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
+index c1a621d..773bbc3 100644
+--- a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
++++ b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.cpp
+@@ -23,6 +23,7 @@ void clearReifiedDescriptorSet(ReifiedDescriptorSet* set) {
+     set->poolId = -1;
+     set->allocationPending = false;
+     set->allocatedFromPoolIds = false;
++    set->hasPendingWrites = false;
+     set->allWrites.bindings.clear();
+     set->pendingWriteArrayRanges.clear();
+ }
+@@ -190,21 +191,20 @@ static void forEachDescriptorBindingElement(
+             continue;
+         }
+         if constexpr (Dir == CopyDirection::WriteToTable) {
+-            auto& entry = sparse->elements[currArrayElement];
++            auto& entry = sparse->getOrCreate(currArrayElement);
+             const bool wasPending = entry.pendingWrite;
+             fn(table.bindings[currBinding], entry, i);
+             if (entry.type == DescriptorWriteType::Empty) {
+-                sparse->elements.erase(currArrayElement);
++                sparse->erase(currArrayElement);
+             } else {
+                 entry.pendingWrite = true;
+-                if (!wasPending) {
++                if (!wasPending && currArrayElement != 0) {
+                     sparse->dirtyIndices.push_back(currArrayElement);
+                 }
+             }
+         } else {
+-            auto it = sparse->elements.find(currArrayElement);
+-            fn(table.bindings[currBinding],
+-               it != sparse->elements.end() ? it->second : kEmptyElement, i);
++            const DescriptorBindingElementWrite* element = sparse->find(currArrayElement);
++            fn(table.bindings[currBinding], element ? *element : kEmptyElement, i);
+         }
+         ++i;
+         ++currArrayElement;
+@@ -296,23 +296,96 @@ bool isDescriptorTypeAccelerationStructure(VkDescriptorType descType) {
+     return descType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+ }
+ 
+-void doEmulatedDescriptorWrite(const VkWriteDescriptorSet* write, ReifiedDescriptorSet* toWrite) {
+-    std::lock_guard<std::recursive_mutex> lock(toWrite->lock);
++static void writeImageInfosLocked(VkDescriptorType descType, uint32_t binding,
++                                  uint32_t dstArrayElement, uint32_t count,
++                                  const VkDescriptorImageInfo* imageInfos,
++                                  ReifiedDescriptorSet* set) {
++    // The sampler member is only read for descriptors that contain a sampler of their own.
++    const bool hasSampler = (descType == VK_DESCRIPTOR_TYPE_SAMPLER ||
++                             descType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
++                            (binding >= set->bindingIsImmutableSampler.size() ||
++                             !set->bindingIsImmutableSampler[binding]);
++    set->hasPendingWrites = true;
++    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
++        set->allWrites, binding, dstArrayElement, count,
++        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
++            uint32_t i) {
++            entry.imageInfo = imageInfos[i];
++            if (!hasSampler) entry.imageInfo.sampler = VK_NULL_HANDLE;
++            entry.type = DescriptorWriteType::ImageInfo;
++            bindingWrite.descriptorType = descType;
++            auto* imageView = gfxstream_vk_image_view_from_handle(entry.imageInfo.imageView);
++            if (imageView) {
++                entry.alive = imageView->alive;
++            } else {
++                entry.alive.reset();
++            }
++            auto* sampler = gfxstream_vk_sampler_from_handle(entry.imageInfo.sampler);
++            if (sampler) {
++                entry.samplerAlive = sampler->alive;
++            } else {
++                entry.samplerAlive.reset();
++            }
++        });
++}
++
++static void writeBufferInfosLocked(VkDescriptorType descType, uint32_t binding,
++                                   uint32_t dstArrayElement, uint32_t count,
++                                   const VkDescriptorBufferInfo* bufferInfos,
++                                   ReifiedDescriptorSet* set) {
++    set->hasPendingWrites = true;
++    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
++        set->allWrites, binding, dstArrayElement, count,
++        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
++            uint32_t i) {
++            entry.bufferInfo = bufferInfos[i];
++            entry.type = DescriptorWriteType::BufferInfo;
++            bindingWrite.descriptorType = descType;
++            auto* buffer = gfxstream_vk_buffer_from_handle(entry.bufferInfo.buffer);
++            if (buffer) {
++                entry.alive = buffer->alive;
++            } else {
++                entry.alive.reset();
++            }
++        });
++}
++
++static void writeBufferViewsLocked(VkDescriptorType descType, uint32_t binding,
++                                   uint32_t dstArrayElement, uint32_t count,
++                                   const VkBufferView* bufferViews, ReifiedDescriptorSet* set) {
++    set->hasPendingWrites = true;
++    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
++        set->allWrites, binding, dstArrayElement, count,
++        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
++            uint32_t i) {
++            entry.bufferView = bufferViews[i];
++            entry.type = DescriptorWriteType::BufferView;
++            bindingWrite.descriptorType = descType;
++            auto* bufferView = gfxstream_vk_buffer_view_from_handle(entry.bufferView);
++            if (bufferView) {
++                entry.alive = bufferView->alive;
++            } else {
++                entry.alive.reset();
++            }
++        });
++}
++
++static void doEmulatedDescriptorWriteLocked(const VkWriteDescriptorSet* write,
++                                            ReifiedDescriptorSet* toWrite) {
+     VkDescriptorType descType = write->descriptorType;
+     uint32_t dstBinding = write->dstBinding;
+     uint32_t dstArrayElement = write->dstArrayElement;
+     uint32_t descriptorCount = write->descriptorCount;
+ 
+     if (isDescriptorTypeImageInfo(descType)) {
+-        doEmulatedDescriptorImageInfoWriteFromTemplate(descType, dstBinding, dstArrayElement,
+-                                                       descriptorCount, write->pImageInfo, toWrite);
++        writeImageInfosLocked(descType, dstBinding, dstArrayElement, descriptorCount,
++                              write->pImageInfo, toWrite);
+     } else if (isDescriptorTypeBufferInfo(descType)) {
+-        doEmulatedDescriptorBufferInfoWriteFromTemplate(
+-            descType, dstBinding, dstArrayElement, descriptorCount, write->pBufferInfo, toWrite);
++        writeBufferInfosLocked(descType, dstBinding, dstArrayElement, descriptorCount,
++                               write->pBufferInfo, toWrite);
+     } else if (isDescriptorTypeBufferView(descType)) {
+-        doEmulatedDescriptorBufferViewWriteFromTemplate(descType, dstBinding, dstArrayElement,
+-                                                        descriptorCount, write->pTexelBufferView,
+-                                                        toWrite);
++        writeBufferViewsLocked(descType, dstBinding, dstArrayElement, descriptorCount,
++                               write->pTexelBufferView, toWrite);
+     } else if (isDescriptorTypeInlineUniformBlock(descType)) {
+         const VkWriteDescriptorSetInlineUniformBlock* descInlineUniformBlock =
+             static_cast<const VkWriteDescriptorSetInlineUniformBlock*>(write->pNext);
+@@ -326,6 +399,7 @@ void doEmulatedDescriptorWrite(const VkWriteDescriptorSet* write, ReifiedDescrip
+             mesa_loge("%s: did not find inline uniform block\n", __func__);
+             return;
+         }
++        toWrite->hasPendingWrites = true;
+         writeInlineUniformBlockBytes(toWrite->allWrites, dstBinding, dstArrayElement,
+                                      descInlineUniformBlock->pData,
+                                      descInlineUniformBlock->dataSize);
+@@ -337,6 +411,18 @@ void doEmulatedDescriptorWrite(const VkWriteDescriptorSet* write, ReifiedDescrip
+     }
+ }
+ 
++void doEmulatedDescriptorWrites(uint32_t writeCount, const VkWriteDescriptorSet* writes) {
++    for (uint32_t i = 0; i < writeCount;) {
++        const VkDescriptorSet dstSet = writes[i].dstSet;
++        ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(dstSet)->reified;
++        // Applications group their writes by set, so one lock covers the whole run.
++        std::lock_guard<std::recursive_mutex> lock(reified->lock);
++        for (; i < writeCount && writes[i].dstSet == dstSet; ++i) {
++            doEmulatedDescriptorWriteLocked(&writes[i], reified);
++        }
++    }
++}
++
+ void doEmulatedDescriptorCopy(const VkCopyDescriptorSet* copy, const ReifiedDescriptorSet* src,
+                               ReifiedDescriptorSet* dst) {
+     // Lock in total pointer order (matching commitDescriptorSetUpdates) instead of
+@@ -353,6 +439,7 @@ void doEmulatedDescriptorCopy(const VkCopyDescriptorSet* copy, const ReifiedDesc
+     if (copy->descriptorCount == 0 || copy->srcBinding >= srcTable.bindings.size()) {
+         return;
+     }
++    dst->hasPendingWrites = true;
+ 
+     // src/dst may be the same descriptor set, so we need to create a temporary array for that case.
+     // (TODO: Maybe just notice the pointers are the same? can aliasing in any other way happen?)
+@@ -379,18 +466,7 @@ void doEmulatedDescriptorImageInfoWriteFromTemplate(VkDescriptorType descType, u
+                                                     const VkDescriptorImageInfo* imageInfos,
+                                                     ReifiedDescriptorSet* set) {
+     std::lock_guard<std::recursive_mutex> lock(set->lock);
+-    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+-        set->allWrites, binding, dstArrayElement, count,
+-        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+-            uint32_t i) {
+-            entry.imageInfo = imageInfos[i];
+-            entry.type = DescriptorWriteType::ImageInfo;
+-            bindingWrite.descriptorType = descType;
+-            auto* imageView = gfxstream_vk_image_view_from_handle(entry.imageInfo.imageView);
+-            entry.alive = imageView ? imageView->alive : std::weak_ptr<bool>();
+-            auto* sampler = gfxstream_vk_sampler_from_handle(entry.imageInfo.sampler);
+-            entry.samplerAlive = sampler ? sampler->alive : std::weak_ptr<bool>();
+-        });
++    writeImageInfosLocked(descType, binding, dstArrayElement, count, imageInfos, set);
+ }
+ 
+ void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+@@ -398,16 +474,7 @@ void doEmulatedDescriptorBufferInfoWriteFromTemplate(VkDescriptorType descType,
+                                                      const VkDescriptorBufferInfo* bufferInfos,
+                                                      ReifiedDescriptorSet* set) {
+     std::lock_guard<std::recursive_mutex> lock(set->lock);
+-    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+-        set->allWrites, binding, dstArrayElement, count,
+-        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+-            uint32_t i) {
+-            entry.bufferInfo = bufferInfos[i];
+-            entry.type = DescriptorWriteType::BufferInfo;
+-            bindingWrite.descriptorType = descType;
+-            auto* buffer = gfxstream_vk_buffer_from_handle(entry.bufferInfo.buffer);
+-            entry.alive = buffer ? buffer->alive : std::weak_ptr<bool>();
+-        });
++    writeBufferInfosLocked(descType, binding, dstArrayElement, count, bufferInfos, set);
+ }
+ 
+ void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType, uint32_t binding,
+@@ -415,16 +482,7 @@ void doEmulatedDescriptorBufferViewWriteFromTemplate(VkDescriptorType descType,
+                                                      const VkBufferView* bufferViews,
+                                                      ReifiedDescriptorSet* set) {
+     std::lock_guard<std::recursive_mutex> lock(set->lock);
+-    forEachDescriptorBindingElement<CopyDirection::WriteToTable>(
+-        set->allWrites, binding, dstArrayElement, count,
+-        [&](DescriptorBindingWrite& bindingWrite, DescriptorBindingElementWrite& entry,
+-            uint32_t i) {
+-            entry.bufferView = bufferViews[i];
+-            entry.type = DescriptorWriteType::BufferView;
+-            bindingWrite.descriptorType = descType;
+-            auto* bufferView = gfxstream_vk_buffer_view_from_handle(entry.bufferView);
+-            entry.alive = bufferView ? bufferView->alive : std::weak_ptr<bool>();
+-        });
++    writeBufferViewsLocked(descType, binding, dstArrayElement, count, bufferViews, set);
+ }
+ 
+ void doEmulatedDescriptorInlineUniformBlockFromTemplate(VkDescriptorType descType, uint32_t binding,
+@@ -433,6 +491,7 @@ void doEmulatedDescriptorInlineUniformBlockFromTemplate(VkDescriptorType descTyp
+                                                         ReifiedDescriptorSet* set) {
+     std::lock_guard<std::recursive_mutex> lock(set->lock);
+     (void)descType;
++    set->hasPendingWrites = true;
+     writeInlineUniformBlockBytes(set->allWrites, binding, dstArrayElement, pData, count);
+ }
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
+index 0e190a4..1920981 100644
+--- a/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
++++ b/src/gfxstream/guest/vulkan_enc/DescriptorSetVirtualization.h
+@@ -40,10 +40,34 @@ struct DescriptorBindingElementWrite {
+     std::weak_ptr<bool> samplerAlive;
+ };
+ 
++// Most bindings hold a single descriptor, so element 0 is stored inline: writing and committing it
++// takes neither a hash lookup nor an allocation.
+ struct DescriptorBindingSparseWrite {
+     uint32_t descriptorCount = 0;
+-    std::unordered_map<uint32_t, DescriptorBindingElementWrite> elements;
++    DescriptorBindingElementWrite first;
++    std::unordered_map<uint32_t, DescriptorBindingElementWrite> rest;
++    // Elements with a pending write, except element 0, which only has its pendingWrite flag.
+     std::vector<uint32_t> dirtyIndices;
++
++    DescriptorBindingElementWrite& getOrCreate(uint32_t index) {
++        return index == 0 ? first : rest[index];
++    }
++    const DescriptorBindingElementWrite* find(uint32_t index) const {
++        if (index == 0) return &first;
++        auto it = rest.find(index);
++        return it == rest.end() ? nullptr : &it->second;
++    }
++    DescriptorBindingElementWrite* find(uint32_t index) {
++        return const_cast<DescriptorBindingElementWrite*>(
++            static_cast<const DescriptorBindingSparseWrite*>(this)->find(index));
++    }
++    void erase(uint32_t index) {
++        if (index == 0) {
++            first = DescriptorBindingElementWrite{};
++        } else {
++            rest.erase(index);
++        }
++    }
+ };
+ 
+ struct DescriptorInlineUniformBlockWrite {
+@@ -84,6 +108,9 @@ struct ReifiedDescriptorSet {
+     bool allocationPending;
+     bool allocatedFromPoolIds = false;
+ 
++    // True if allWrites has writes that were not sent to the host yet.
++    bool hasPendingWrites = false;
++
+     // Indexed first by binding number
+     DescriptorWriteTable allWrites;
+ 
+@@ -134,7 +161,7 @@ bool isDescriptorTypeBufferView(VkDescriptorType descType);
+ bool isDescriptorTypeInlineUniformBlock(VkDescriptorType descType);
+ bool isDescriptorTypeAccelerationStructure(VkDescriptorType descType);
+ 
+-void doEmulatedDescriptorWrite(const VkWriteDescriptorSet* write, ReifiedDescriptorSet* toWrite);
++void doEmulatedDescriptorWrites(uint32_t writeCount, const VkWriteDescriptorSet* writes);
+ void doEmulatedDescriptorCopy(const VkCopyDescriptorSet* copy, const ReifiedDescriptorSet* src,
+                               ReifiedDescriptorSet* dst);
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index 0cac8b6..683b548 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -6,6 +6,7 @@
+ #define GFXSTREAM_LINUX_FD_HANDLE_TYPES (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+ #include "ResourceTracker.h"
+ 
++
+ #include "CommandBufferStagingStream.h"
+ #include "DescriptorSetVirtualization.h"
+ #include "HostVisibleMemoryVirtualization.h"
+@@ -32,6 +33,8 @@
+ #include <stdlib.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <atomic>
+ #include <chrono>
+ #include <random>
+ #include <set>
+@@ -181,10 +184,46 @@ struct StagingInfo {
+ 
+ static StagingInfo sStaging;
+ 
++// The descriptor sets a command buffer has bound since it was last reset. Binding is on the hot path
++// of recording, so sets are appended and duplicates are only removed when the list would have to grow.
+ struct CommandBufferPendingDescriptorSets {
+-    std::unordered_set<VkDescriptorSet> sets;
++    std::vector<VkDescriptorSet> sets;
++
++    void add(VkDescriptorSet set) {
++        if (sets.size() == sets.capacity() && sets.size() >= 1024) {
++            std::sort(sets.begin(), sets.end());
++            sets.erase(std::unique(sets.begin(), sets.end()), sets.end());
++            if (sets.size() > sets.capacity() / 2) sets.reserve(sets.capacity() * 2);
++        }
++        sets.push_back(set);
++    }
++};
++
++// Creating a buffer view is a round trip to the host. Applications that suballocate their dynamic
++// buffers create the same views again and again, so a destroyed view is kept for the next request
++// that describes it, until its buffer is destroyed.
++struct IdleBufferViews {
++    struct KeyHash {
++        size_t operator()(const gfxstream_vk_buffer_view_key& key) const {
++            uint64_t h = key.offset * 0x9e3779b97f4a7c15ull;
++            h = (h ^ (h >> 32) ^ key.range) * 0x9e3779b97f4a7c15ull;
++            h = (h ^ (h >> 32) ^ key.format ^ (key.usage << 32)) * 0x9e3779b97f4a7c15ull;
++            return static_cast<size_t>(h ^ (h >> 32));
++        }
++    };
++    using Views = std::unordered_map<gfxstream_vk_buffer_view_key, VkBufferView, KeyHash>;
++    static constexpr size_t kMaxCount = 4096;
++
++    std::mutex lock;
++    std::unordered_map<VkBuffer, Views> byBuffer;
++    size_t count = 0;
+ };
+ 
++static IdleBufferViews sIdleBufferViews;
++
++// Changes whenever a sampler is destroyed.
++static std::atomic<uint32_t> sSamplerEpoch{1};
++
+ #define HANDLE_REGISTER_IMPL_IMPL(type)                    \
+     void ResourceTracker::register_##type(type obj) {      \
+         std::lock_guard<std::recursive_mutex> lock(mLock); \
+@@ -261,17 +300,36 @@ static bool isHostVisible(const VkPhysicalDeviceMemoryProperties* memoryProps, u
+     return memoryProps->memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+ }
+ 
++bool ResourceTracker::samplerExists(VkSampler sampler) {
++    // Looking a sampler up needs the global lock, and descriptor updates name the same few samplers
++    // over and over, so each thread remembers the ones it found until any sampler is destroyed.
++    struct KnownSamplers {
++        uint32_t epoch = 0;
++        std::array<VkSampler, 64> slots{};
++    };
++    static thread_local KnownSamplers known;
++
++    const uint32_t epoch = sSamplerEpoch.load(std::memory_order_acquire);
++    if (known.epoch != epoch) {
++        known.slots.fill(VK_NULL_HANDLE);
++        known.epoch = epoch;
++    }
++    VkSampler& slot = known.slots[((uint64_t)sampler >> 6) % known.slots.size()];
++    if (slot == sampler) return true;
++
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++    if (info_VkSampler.find(sampler) == info_VkSampler.end()) return false;
++    slot = sampler;
++    return true;
++}
++
+ VkDescriptorImageInfo ResourceTracker::filterNonexistentSampler(
+     const VkDescriptorImageInfo& inputInfo) {
+     VkSampler sampler = inputInfo.sampler;
+ 
+     VkDescriptorImageInfo res = inputInfo;
+ 
+-    if (sampler) {
+-        auto it = info_VkSampler.find(sampler);
+-        bool samplerExists = it != info_VkSampler.end();
+-        if (!samplerExists) res.sampler = 0;
+-    }
++    if (sampler && !samplerExists(sampler)) res.sampler = 0;
+ 
+     return res;
+ }
+@@ -823,8 +881,9 @@ static VkResult createFence(VkDevice device, uint64_t hostFenceHandle, int64_t&
+     return VK_SUCCESS;
+ }
+ 
+-static void collectAllPendingDescriptorSetsBottomUp(const std::vector<VkCommandBuffer>& workingSet,
+-                                                    std::unordered_set<VkDescriptorSet>& allDs) {
++// Lists |workingSet| and every secondary command buffer below it, secondaries first.
++static void collectCommandBuffersBottomUp(const std::vector<VkCommandBuffer>& workingSet,
++                                          std::vector<VkCommandBuffer>& all) {
+     if (workingSet.empty()) return;
+ 
+     std::vector<VkCommandBuffer> nextLevel;
+@@ -836,239 +895,164 @@ static void collectAllPendingDescriptorSetsBottomUp(const std::vector<VkCommandB
+         });
+     }
+ 
+-    collectAllPendingDescriptorSetsBottomUp(nextLevel, allDs);
+-
+-    for (auto cmdbuf : workingSet) {
+-        struct goldfish_VkCommandBuffer* cb = gfxstream_vk_command_buffer_from_handle(cmdbuf);
++    collectCommandBuffersBottomUp(nextLevel, all);
++    all.insert(all.end(), workingSet.begin(), workingSet.end());
++}
+ 
+-        if (!cb->userPtr) {
+-            continue;  // No descriptors to update.
+-        }
++static void commitDescriptorWrite(VkEncoder* enc, VkDescriptorSet set,
++                                  const ReifiedDescriptorSet* reified, uint32_t binding,
++                                  DescriptorBindingSparseWrite& elements, uint32_t element,
++                                  VkEncoder::DescriptorCommit& commit) {
++    DescriptorBindingElementWrite* write = elements.find(element);
++    if (!write || !write->pendingWrite) return;
++    write->pendingWrite = false;
+ 
+-        CommandBufferPendingDescriptorSets* pendingDescriptorSets =
+-            (CommandBufferPendingDescriptorSets*)(cb->userPtr);
++    VkWriteDescriptorSet forHost = {
++        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++        .dstSet = set,
++        .dstBinding = binding,
++        .dstArrayElement = element,
++        .descriptorCount = 1,
++        .descriptorType = reified->allWrites.bindings[binding].descriptorType,
++    };
+ 
+-        if (pendingDescriptorSets->sets.empty()) {
+-            continue;  // No descriptors to update.
++    // VK_EXT_descriptor_indexing allows an application to update a descriptor set and then destroy
++    // the corresponding descriptor resource before submitting the command buffer if the descriptor
++    // is unused.
++    //
++    // VK_KHR_robustness2 allows an application to explicitly set VK_NULL_HANDLE for unused
++    // resources in descriptors.
++    //
++    // Gfxstream should send writes with VK_NULL_HANDLE (the `!= VK_NULL_HANDLE` checks below) but
++    // should not send writes for destroyed resources (the `alive.expired()` checks below) to
++    // support both without trying to dereference deleted handles on the host.
++    bool resourcesAlive = true;
++    switch (write->type) {
++        case DescriptorWriteType::ImageInfo: {
++            const bool isSampler = forHost.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER;
++            const bool hasSampler =
++                isSampler || forHost.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++            if (!isSampler && write->imageInfo.imageView != VK_NULL_HANDLE) {
++                resourcesAlive &= !write->alive.expired();
++            }
++            if (hasSampler && write->imageInfo.sampler != VK_NULL_HANDLE &&
++                (binding >= reified->bindingIsImmutableSampler.size() ||
++                 !reified->bindingIsImmutableSampler[binding])) {
++                resourcesAlive &= !write->samplerAlive.expired();
++            }
++            forHost.pImageInfo = &write->imageInfo;
++            break;
+         }
++        case DescriptorWriteType::BufferInfo:
++            resourcesAlive =
++                write->bufferInfo.buffer == VK_NULL_HANDLE || !write->alive.expired();
++            forHost.pBufferInfo = &write->bufferInfo;
++            break;
++        case DescriptorWriteType::BufferView:
++            resourcesAlive = write->bufferView == VK_NULL_HANDLE || !write->alive.expired();
++            forHost.pTexelBufferView = &write->bufferView;
++            break;
++        case DescriptorWriteType::AccelerationStructure:
++            // TODO
++            mesa_loge("Encountered pending acceleration structure desc write, abort (NYI)\n");
++            abort();
++        case DescriptorWriteType::Empty:
++            resourcesAlive = false;
++            break;
++    }
+ 
+-        allDs.insert(pendingDescriptorSets->sets.begin(), pendingDescriptorSets->sets.end());
++    if (!resourcesAlive) {
++        elements.erase(element);
++        return;
+     }
++
++    // TODO: Combine multiple writes into one VkWriteDescriptorSet.
++    enc->addDescriptorWrite(forHost, commit);
+ }
+ 
++// Sends the descriptor set allocations and writes that the host has not seen yet. |sets| may name a
++// set more than once: its pending state is cleared the first time.
+ static void commitDescriptorSetUpdates(void* context, VkQueue queue,
+-                                       const std::unordered_set<VkDescriptorSet>& sets) {
++                                       const std::vector<VkDescriptorSet>& sets) {
+     if (sets.empty()) return;
+ 
+     VkEncoder* enc = (VkEncoder*)context;
+ 
+-    std::vector<ReifiedDescriptorSet*> sortedReified;
+-    sortedReified.reserve(sets.size());
+-    for (auto set : sets) {
+-        sortedReified.push_back(gfxstream_vk_descriptor_set_from_handle(set)->reified);
+-    }
+-    std::sort(sortedReified.begin(), sortedReified.end());
+-    sortedReified.erase(std::unique(sortedReified.begin(), sortedReified.end()),
+-                        sortedReified.end());
+-    std::vector<std::unique_lock<std::recursive_mutex>> reifiedLocks;
+-    reifiedLocks.reserve(sortedReified.size());
+-    for (auto* r : sortedReified) {
+-        reifiedLocks.emplace_back(r->lock);
+-    }
+-
+-    std::unordered_map<VkDescriptorPool, uint32_t> poolSet;
+-    std::vector<VkDescriptorPool> pools;
+-    std::vector<VkDescriptorSetLayout> setLayouts;
+-    std::vector<uint64_t> poolIds;
+-    std::vector<uint32_t> descriptorSetWhichPool;
+-    std::vector<uint32_t> pendingAllocations;
+-    std::vector<uint32_t> writeStartingIndices;
+-    std::vector<VkWriteDescriptorSet> writesForHost;
+-
++    static thread_local VkEncoder::DescriptorCommit commit;
++    commit.pools.clear();
++    commit.setLayouts.clear();
++    commit.setPoolIds.clear();
++    commit.setWhichPool.clear();
++    commit.setPendingAllocation.clear();
++    commit.setFirstWrite.clear();
++    commit.writesSize = 0;
++    commit.writeCount = 0;
++
++    std::unordered_map<VkDescriptorPool, uint32_t> poolIndices;
+     uint32_t poolIndex = 0;
+-    uint32_t currentWriteIndex = 0;
+-    bool hasPendingAllocations = false;
++    uint32_t seqno = 0;
++
+     for (auto set : sets) {
+         ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(set)->reified;
+-        VkDescriptorPool pool = reified->pool;
+-        VkDescriptorSetLayout setLayout = reified->setLayout;
+-
+-        auto it = poolSet.find(pool);
+-        if (it == poolSet.end()) {
+-            poolSet[pool] = poolIndex;
+-            descriptorSetWhichPool.push_back(poolIndex);
+-            pools.push_back(pool);
+-            ++poolIndex;
+-        } else {
+-            uint32_t savedPoolIndex = it->second;
+-            descriptorSetWhichPool.push_back(savedPoolIndex);
+-        }
+-
+-        poolIds.push_back(reified->poolId);
+-        setLayouts.push_back(setLayout);
+-        if (reified->allocationPending) {
+-            hasPendingAllocations = true;
+-        }
+-        pendingAllocations.push_back(reified->allocationPending ? 1 : 0);
+-        writeStartingIndices.push_back(currentWriteIndex);
++        std::lock_guard<std::recursive_mutex> lock(reified->lock);
++        if (!reified->allocationPending && !reified->hasPendingWrites) continue;
++
++        // The host executes packets in the order of their sequence numbers. This one is taken before
++        // any pending state is cleared, so another thread that finds a set up to date here can only
++        // submit work that uses it with a later number.
++        if (commit.setPoolIds.empty()) seqno = ResourceTracker::nextSeqno();
++
++        if (commit.pools.empty() || commit.pools[poolIndex] != reified->pool) {
++            auto [it, inserted] = poolIndices.try_emplace(
++                reified->pool, static_cast<uint32_t>(commit.pools.size()));
++            if (inserted) commit.pools.push_back(reified->pool);
++            poolIndex = it->second;
++        }
++        commit.setLayouts.push_back(reified->setLayout);
++        commit.setPoolIds.push_back(reified->poolId);
++        commit.setWhichPool.push_back(poolIndex);
++        commit.setPendingAllocation.push_back(reified->allocationPending ? 1 : 0);
++        commit.setFirstWrite.push_back(commit.writeCount);
++        reified->allocationPending = false;
+ 
+-        auto& writes = reified->allWrites;
++        if (!reified->hasPendingWrites) continue;
++        reified->hasPendingWrites = false;
+ 
+-        for (size_t i = 0; i < writes.bindings.size(); ++i) {
+-            uint32_t binding = i;
+-            auto& bindingWrite = writes.bindings[i];
++        auto& bindings = reified->allWrites.bindings;
++        for (uint32_t binding = 0; binding < bindings.size(); ++binding) {
++            auto& bindingWrite = bindings[binding];
+ 
+-            if (auto* elementWrites =
++            if (auto* elements =
+                     std::get_if<DescriptorBindingSparseWrite>(&bindingWrite.elements)) {
+-                for (uint32_t j : elementWrites->dirtyIndices) {
+-                    auto elemIt = elementWrites->elements.find(j);
+-                    if (elemIt == elementWrites->elements.end()) continue;
+-                    auto& write = elemIt->second;
+-                    if (!write.pendingWrite) continue;
+-                    write.pendingWrite = false;
+-
+-                    if (write.type == DescriptorWriteType::Empty) {
+-                        elementWrites->elements.erase(elemIt);
+-                        continue;
+-                    }
+-
+-                    uint32_t dstArrayElement = 0;
+-                    uint32_t descriptorCount = 1;
+-                    const void* pNext = nullptr;
+-
+-                    VkDescriptorImageInfo* imageInfo = nullptr;
+-                    VkDescriptorBufferInfo* bufferInfo = nullptr;
+-                    VkBufferView* bufferView = nullptr;
+-
+-                    // VK_EXT_descriptor_indexing allows an application to update a descriptor
+-                    // set and then destroy the corresponding descriptor resource before
+-                    // submitting the command buffer if the descriptor is unused.
+-                    //
+-                    // VK_KHR_robustness2 allows an application to explicitly set VK_NULL_HANDLE
+-                    // for unused resources in descriptors.
+-                    //
+-                    // Gfxstream should send writes with VK_NULL_HANDLE (the `!= VK_NULL_HANDLE`
+-                    // checks below) but should not send writes for destroyed resources (the
+-                    // `alive.expired()` checks below) to support both without trying to
+-                    // dereference deleted handles on the host.
+-                    switch (write.type) {
+-                        case DescriptorWriteType::Empty:
+-                            break;
+-                        case DescriptorWriteType::ImageInfo: {
+-                            bool resourcesAlive = true;
+-                            if (bindingWrite.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+-                                write.imageInfo.imageView != VK_NULL_HANDLE) {
+-                                resourcesAlive &= !write.alive.expired();
+-                            }
+-                            if ((bindingWrite.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+-                                 bindingWrite.descriptorType ==
+-                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
+-                                (binding >= reified->bindingIsImmutableSampler.size() ||
+-                                 !reified->bindingIsImmutableSampler[binding]) &&
+-                                write.imageInfo.sampler != VK_NULL_HANDLE) {
+-                                resourcesAlive &= !write.samplerAlive.expired();
+-                            }
+-                            if (!resourcesAlive) {
+-                                elementWrites->elements.erase(elemIt);
+-                                continue;
+-                            }
+-                            dstArrayElement = j;
+-                            imageInfo = &write.imageInfo;
+-                            break;
+-                        }
+-                        case DescriptorWriteType::BufferInfo:
+-                            if (write.bufferInfo.buffer != VK_NULL_HANDLE &&
+-                                write.alive.expired()) {
+-                                elementWrites->elements.erase(elemIt);
+-                                continue;
+-                            }
+-                            dstArrayElement = j;
+-                            bufferInfo = &write.bufferInfo;
+-                            break;
+-                        case DescriptorWriteType::BufferView:
+-                            if (write.bufferView != VK_NULL_HANDLE && write.alive.expired()) {
+-                                elementWrites->elements.erase(elemIt);
+-                                continue;
+-                            }
+-                            dstArrayElement = j;
+-                            bufferView = &write.bufferView;
+-                            break;
+-                        case DescriptorWriteType::AccelerationStructure:
+-                            // TODO
+-                            mesa_loge(
+-                                "Encountered pending acceleration structure "
+-                                "desc write, abort (NYI)\n");
+-                            abort();
+-                        default:
+-                            break;
+-                    }
+-
+-                    // TODO: Combine multiple writes into one VkWriteDescriptorSet.
+-                    VkWriteDescriptorSet forHost = {
+-                        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-                        pNext,
+-                        set,
+-                        binding,
+-                        dstArrayElement,
+-                        descriptorCount,
+-                        bindingWrite.descriptorType,
+-                        imageInfo,
+-                        bufferInfo,
+-                        bufferView,
+-                    };
+-
+-                    writesForHost.push_back(forHost);
+-                    ++currentWriteIndex;
++                commitDescriptorWrite(enc, set, reified, binding, *elements, 0, commit);
++                for (uint32_t element : elements->dirtyIndices) {
++                    commitDescriptorWrite(enc, set, reified, binding, *elements, element, commit);
+                 }
+-                elementWrites->dirtyIndices.clear();
+-            } else if (auto* blockWrite =
++                elements->dirtyIndices.clear();
++            } else if (auto* block =
+                            std::get_if<DescriptorInlineUniformBlockWrite>(&bindingWrite.elements)) {
+-                if (!blockWrite->pendingWrite) continue;
+-
+-                uint32_t descriptorCount = static_cast<uint32_t>(blockWrite->bytes.size());
+-                blockWrite->writeInfo.sType =
+-                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+-                blockWrite->writeInfo.pNext = nullptr;
+-                blockWrite->writeInfo.dataSize = descriptorCount;
+-                blockWrite->writeInfo.pData = blockWrite->bytes.data();
+-
+-                VkWriteDescriptorSet forHost = {
+-                    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+-                    &blockWrite->writeInfo,
+-                    set,
+-                    binding,
+-                    0,  // dstArrayElement
+-                    descriptorCount,
+-                    bindingWrite.descriptorType,
+-                    nullptr,
+-                    nullptr,
+-                    nullptr,
+-                };
++                if (!block->pendingWrite) continue;
++                block->pendingWrite = false;
+ 
+-                writesForHost.push_back(forHost);
+-                ++currentWriteIndex;
+-
+-                blockWrite->pendingWrite = false;
++                const VkWriteDescriptorSetInlineUniformBlock blockInfo = {
++                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,
++                    .dataSize = static_cast<uint32_t>(block->bytes.size()),
++                    .pData = block->bytes.data(),
++                };
++                const VkWriteDescriptorSet forHost = {
++                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++                    .pNext = &blockInfo,
++                    .dstSet = set,
++                    .dstBinding = binding,
++                    .descriptorCount = blockInfo.dataSize,
++                    .descriptorType = bindingWrite.descriptorType,
++                };
++                enc->addDescriptorWrite(forHost, commit);
+             }
+         }
+     }
+ 
+-    // Skip out if there's nothing to VkWriteDescriptorSet or allocate on the host.
+-    if (writesForHost.empty() && !hasPendingAllocations) {
+-        return;
+-    }
+-
+-    enc->vkQueueCommitDescriptorSetUpdatesGOOGLE(
+-        queue, (uint32_t)pools.size(), pools.data(), (uint32_t)sets.size(), setLayouts.data(),
+-        poolIds.data(), descriptorSetWhichPool.data(), pendingAllocations.data(),
+-        writeStartingIndices.data(), (uint32_t)writesForHost.size(), writesForHost.data(),
+-        false /* no lock */);
+-
+-    // If we got here, then we definitely serviced the allocations.
+-    for (auto set : sets) {
+-        ReifiedDescriptorSet* reified = gfxstream_vk_descriptor_set_from_handle(set)->reified;
+-        reified->allocationPending = false;
+-    }
++    if (!commit.setPoolIds.empty()) enc->sendDescriptorCommit(queue, seqno, commit);
+ }
+ 
+ uint32_t ResourceTracker::syncEncodersForCommandBuffer(VkCommandBuffer commandBuffer,
+@@ -1116,7 +1100,7 @@ static void addPendingDescriptorSets(VkCommandBuffer commandBuffer, uint32_t des
+ 
+     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+         if (pDescriptorSets[i]) {
+-            pendingSets->sets.insert(pDescriptorSets[i]);
++            pendingSets->add(pDescriptorSets[i]);
+         }
+     }
+ }
+@@ -1181,6 +1165,7 @@ void ResourceTracker::unregister_VkSampler(VkSampler sampler) {
+ 
+     std::lock_guard<std::recursive_mutex> lock(mLock);
+     info_VkSampler.erase(sampler);
++    sSamplerEpoch.fetch_add(1, std::memory_order_release);
+ }
+ 
+ void ResourceTracker::unregister_VkPrivateDataSlot(VkPrivateDataSlot privateSlot) {
+@@ -5837,6 +5822,34 @@ VkResult ResourceTracker::on_vkCreateDescriptorSetLayout(
+     return res;
+ }
+ 
++bool ResourceTracker::updateDescriptorSetsInGuest(uint32_t descriptorWriteCount,
++                                                  const VkWriteDescriptorSet* pDescriptorWrites,
++                                                  uint32_t descriptorCopyCount,
++                                                  const VkCopyDescriptorSet* pDescriptorCopies) {
++    if (!mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate) return false;
++
++    for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
++        const VkWriteDescriptorSet& write = pDescriptorWrites[i];
++        if (write.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
++            write.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
++            continue;
++        }
++        for (uint32_t j = 0; j < write.descriptorCount; ++j) {
++            const VkSampler sampler = write.pImageInfo[j].sampler;
++            if (sampler && !samplerExists(sampler)) return false;
++        }
++    }
++
++    doEmulatedDescriptorWrites(descriptorWriteCount, pDescriptorWrites);
++    for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
++        doEmulatedDescriptorCopy(
++            &pDescriptorCopies[i],
++            gfxstream_vk_descriptor_set_from_handle(pDescriptorCopies[i].srcSet)->reified,
++            gfxstream_vk_descriptor_set_from_handle(pDescriptorCopies[i].dstSet)->reified);
++    }
++    return true;
++}
++
+ void ResourceTracker::on_vkUpdateDescriptorSets(void* context, VkDevice device,
+                                                 uint32_t descriptorWriteCount,
+                                                 const VkWriteDescriptorSet* pDescriptorWrites,
+@@ -5896,11 +5909,7 @@ void ResourceTracker::on_vkUpdateDescriptorSets(void* context, VkDevice device,
+     }
+ 
+     if (mFeatureInfo.hasVulkanBatchedDescriptorSetUpdate) {
+-        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+-            VkDescriptorSet set = transformedWrites[i].dstSet;
+-            doEmulatedDescriptorWrite(&transformedWrites[i],
+-                                      gfxstream_vk_descriptor_set_from_handle(set)->reified);
+-        }
++        doEmulatedDescriptorWrites(descriptorWriteCount, transformedWrites.data());
+ 
+         for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+             doEmulatedDescriptorCopy(
+@@ -6285,9 +6294,87 @@ VkResult ResourceTracker::on_vkCreateBuffer(void* context, VkResult, VkDevice de
+ void ResourceTracker::on_vkDestroyBuffer(void* context, VkDevice device, VkBuffer buffer,
+                                          const VkAllocationCallbacks* pAllocator) {
+     VkEncoder* enc = (VkEncoder*)context;
++
++    IdleBufferViews::Views idle;
++    if (buffer != VK_NULL_HANDLE) {
++        std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
++        // From here on, destroying a view of this buffer does not keep it.
++        gfxstream_vk_buffer_from_handle(buffer)->alive.reset();
++        auto it = sIdleBufferViews.byBuffer.find(buffer);
++        if (it != sIdleBufferViews.byBuffer.end()) {
++            idle = std::move(it->second);
++            sIdleBufferViews.count -= idle.size();
++            sIdleBufferViews.byBuffer.erase(it);
++        }
++    }
++    for (const auto& [key, view] : idle) {
++        enc->vkDestroyBufferView(device, view, nullptr, true /* do lock */);
++    }
++
+     enc->vkDestroyBuffer(device, buffer, pAllocator, true /* do lock */);
+ }
+ 
++VkResult ResourceTracker::on_vkCreateBufferView(void* context, VkResult, VkDevice device,
++                                                const VkBufferViewCreateInfo* pCreateInfo,
++                                                const VkAllocationCallbacks* pAllocator,
++                                                VkBufferView* pView) {
++    VkEncoder* enc = (VkEncoder*)context;
++
++    const auto* usageInfo = vk_find_struct_const(pCreateInfo->pNext, BUFFER_USAGE_FLAGS_2_CREATE_INFO);
++    const bool reusable =
++        !pCreateInfo->pNext || ((const void*)usageInfo == pCreateInfo->pNext && !usageInfo->pNext);
++    const gfxstream_vk_buffer_view_key key = {
++        .offset = pCreateInfo->offset,
++        .range = pCreateInfo->range,
++        .usage = usageInfo ? usageInfo->usage : 0,
++        .format = pCreateInfo->format,
++        .flags = pCreateInfo->flags,
++    };
++
++    if (reusable) {
++        std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
++        auto views = sIdleBufferViews.byBuffer.find(pCreateInfo->buffer);
++        if (views != sIdleBufferViews.byBuffer.end()) {
++            auto it = views->second.find(key);
++            if (it != views->second.end()) {
++                *pView = it->second;
++                views->second.erase(it);
++                --sIdleBufferViews.count;
++                return VK_SUCCESS;
++            }
++        }
++    }
++
++    VkResult res = enc->vkCreateBufferView(device, pCreateInfo, pAllocator, pView, true /* do lock */);
++    if (res == VK_SUCCESS && reusable) {
++        auto* view = gfxstream_vk_buffer_view_from_handle(*pView);
++        view->reusable = true;
++        view->buffer = pCreateInfo->buffer;
++        view->bufferAlive = gfxstream_vk_buffer_from_handle(pCreateInfo->buffer)->alive;
++        view->key = key;
++    }
++    return res;
++}
++
++void ResourceTracker::on_vkDestroyBufferView(void* context, VkDevice device,
++                                             VkBufferView bufferView,
++                                             const VkAllocationCallbacks* pAllocator) {
++    auto* view = gfxstream_vk_buffer_view_from_handle(bufferView);
++    if (view && view->reusable) {
++        std::lock_guard<std::mutex> lock(sIdleBufferViews.lock);
++        if (!view->bufferAlive.expired() && sIdleBufferViews.count < IdleBufferViews::kMaxCount &&
++            sIdleBufferViews.byBuffer[view->buffer].try_emplace(view->key, bufferView).second) {
++            // Descriptor writes that name the destroyed view must still see that it is gone.
++            view->alive = std::make_shared<bool>(true);
++            ++sIdleBufferViews.count;
++            return;
++        }
++    }
++
++    VkEncoder* enc = (VkEncoder*)context;
++    enc->vkDestroyBufferView(device, bufferView, pAllocator, true /* do lock */);
++}
++
+ void ResourceTracker::on_vkGetBufferMemoryRequirements(void* context, VkDevice device,
+                                                        VkBuffer buffer,
+                                                        VkMemoryRequirements* pMemoryRequirements) {
+@@ -6619,23 +6706,9 @@ VkResult ResourceTracker::on_vkGetMemoryFdKHR(void* context, VkResult, VkDevice
+ #endif
+ }
+ 
+-void ResourceTracker::flushCommandBufferPendingCommandsBottomUp(
+-    void* context, VkQueue queue, const std::vector<VkCommandBuffer>& workingSet) {
+-    if (workingSet.empty()) return;
+-
+-    std::vector<VkCommandBuffer> nextLevel;
+-    for (auto commandBuffer : workingSet) {
+-        struct goldfish_VkCommandBuffer* cb =
+-            gfxstream_vk_command_buffer_from_handle(commandBuffer);
+-        forAllObjects(cb->subObjects, [&nextLevel](void* secondary) {
+-            nextLevel.push_back((VkCommandBuffer)secondary);
+-        });
+-    }
+-
+-    flushCommandBufferPendingCommandsBottomUp(context, queue, nextLevel);
+-
+-    // After this point, everyone at the previous level has been flushed
+-    for (auto cmdbuf : workingSet) {
++void ResourceTracker::flushCommandBufferPendingCommands(
++    void* context, VkQueue queue, const std::vector<VkCommandBuffer>& commandBuffers) {
++    for (auto cmdbuf : commandBuffers) {
+         struct goldfish_VkCommandBuffer* cb = gfxstream_vk_command_buffer_from_handle(cmdbuf);
+ 
+         // There's no pending commands here, skip. (case 1)
+@@ -6728,14 +6801,24 @@ void ResourceTracker::flushStagingStreams(void* context, VkQueue queue, uint32_t
+     // host takes to decode them. The submitted command buffers and the descriptor sets they
+     // reference are externally synchronized by the application until the submission completes, and
+     // each set has its own lock, so mLock only needs to cover the shared topology bookkeeping.
+-    std::unordered_set<VkDescriptorSet> pendingSets;
++    std::vector<VkCommandBuffer> all;
+     {
+         std::lock_guard<std::recursive_mutex> lock(mLock);
+-        collectAllPendingDescriptorSetsBottomUp(toFlush, pendingSets);
++        collectCommandBuffersBottomUp(toFlush, all);
++    }
++
++    static thread_local std::vector<VkDescriptorSet> boundSets;
++    boundSets.clear();
++    for (auto commandBuffer : all) {
++        const auto* pending = static_cast<const CommandBufferPendingDescriptorSets*>(
++            gfxstream_vk_command_buffer_from_handle(commandBuffer)->userPtr);
++        if (pending) {
++            boundSets.insert(boundSets.end(), pending->sets.begin(), pending->sets.end());
++        }
+     }
+ 
+-    commitDescriptorSetUpdates(context, queue, pendingSets);
+-    flushCommandBufferPendingCommandsBottomUp(context, queue, toFlush);
++    commitDescriptorSetUpdates(context, queue, boundSets);
++    flushCommandBufferPendingCommands(context, queue, all);
+ 
+     std::lock_guard<std::recursive_mutex> lock(mLock);
+     for (auto cb : toFlush) {
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+index 2a6bb8e..ac29671 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -237,6 +237,12 @@ class ResourceTracker {
+     void on_vkDestroyBuffer(void* context, VkDevice device, VkBuffer buffer,
+                             const VkAllocationCallbacks* pAllocator);
+ 
++    VkResult on_vkCreateBufferView(void* context, VkResult input_result, VkDevice device,
++                                   const VkBufferViewCreateInfo* pCreateInfo,
++                                   const VkAllocationCallbacks* pAllocator, VkBufferView* pView);
++    void on_vkDestroyBufferView(void* context, VkDevice device, VkBufferView bufferView,
++                                const VkAllocationCallbacks* pAllocator);
++
+     void on_vkGetBufferMemoryRequirements(void* context, VkDevice device, VkBuffer buffer,
+                                           VkMemoryRequirements* pMemoryRequirements);
+     void on_vkGetBufferMemoryRequirements2(void* context, VkDevice device,
+@@ -425,6 +431,12 @@ class ResourceTracker {
+                                             const VkAllocationCallbacks* pAllocator,
+                                             VkDescriptorSetLayout* pSetLayout);
+ 
++    // Records the update in the guest's copy of the descriptor sets, which is sent when a command
++    // buffer that uses them is submitted. Returns false if the update has to be sanitized first.
++    bool updateDescriptorSetsInGuest(uint32_t descriptorWriteCount,
++                                     const VkWriteDescriptorSet* pDescriptorWrites,
++                                     uint32_t descriptorCopyCount,
++                                     const VkCopyDescriptorSet* pDescriptorCopies);
+     void on_vkUpdateDescriptorSets(void* context, VkDevice device, uint32_t descriptorWriteCount,
+                                    const VkWriteDescriptorSet* pDescriptorWrites,
+                                    uint32_t descriptorCopyCount,
+@@ -716,7 +728,7 @@ class ResourceTracker {
+ 
+     void transformBufferMemoryRequirements2ForGuest(VkBuffer buffer, VkMemoryRequirements2* reqs2);
+ 
+-    void flushCommandBufferPendingCommandsBottomUp(void* context, VkQueue queue,
++    void flushCommandBufferPendingCommands(void* context, VkQueue queue,
+                                                    const std::vector<VkCommandBuffer>& workingSet);
+ 
+     template <class VkSubmitInfoType>
+@@ -959,6 +971,7 @@ class ResourceTracker {
+ #endif  // VK_USE_PLATFORM_FUCHSIA
+     };
+ 
++    bool samplerExists(VkSampler sampler);
+     VkDescriptorImageInfo filterNonexistentSampler(const VkDescriptorImageInfo& inputInfo);
+ 
+     // The template writes are expanded on the guest; khr picks the KHR entry points for the
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+index 3499964..e47ed63 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+@@ -93,3 +93,50 @@ std::string VkEncoder::getPacketContents(const uint8_t* ptr, size_t len) {
+     }
+     return result;
+ }
++
++void VkEncoder::addDescriptorWrite(const VkWriteDescriptorSet& write, DescriptorCommit& commit) {
++    size_t size = 0;
++    count_VkWriteDescriptorSet(sFeatureBits, VK_STRUCTURE_TYPE_MAX_ENUM, &write, &size);
++    if (commit.writes.size() < commit.writesSize + size) {
++        commit.writes.resize(2 * (commit.writesSize + size));
++    }
++    uint8_t* ptr = commit.writes.data() + commit.writesSize;
++    reservedmarshal_VkWriteDescriptorSet(mImpl->stream(), VK_STRUCTURE_TYPE_MAX_ENUM, &write, &ptr);
++    commit.writesSize += size;
++    ++commit.writeCount;
++}
++
++void VkEncoder::sendDescriptorCommit(VkQueue queue, uint32_t seqno,
++                                     const DescriptorCommit& commit) {
++    auto stream = mImpl->stream();
++    const bool hasSeqno = sFeatureBits & VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT;
++    const uint32_t poolCount = static_cast<uint32_t>(commit.pools.size());
++    const uint32_t setCount = static_cast<uint32_t>(commit.setPoolIds.size());
++
++    size_t headerSize = 2 * sizeof(uint32_t) + (hasSeqno ? sizeof(uint32_t) : 0);
++    headerSize += 8;
++    headerSize += sizeof(uint32_t) + poolCount * 8;
++    headerSize += sizeof(uint32_t) + setCount * (2 * 8 + 3 * sizeof(uint32_t));
++    headerSize += sizeof(uint32_t);
++
++    uint8_t* ptr = stream->reserve(headerSize);
++    writeStreamVal(&ptr, static_cast<uint32_t>(OP_vkQueueCommitDescriptorSetUpdatesGOOGLE));
++    writeStreamVal(&ptr, static_cast<uint32_t>(headerSize + commit.writesSize));
++    if (hasSeqno) writeStreamVal(&ptr, seqno);
++    writeStreamVal(&ptr, gfxstream_vk_queue_to_host_u64(queue));
++    writeStreamVal(&ptr, poolCount);
++    for (VkDescriptorPool descriptorPool : commit.pools) {
++        writeStreamVal(&ptr, gfxstream_vk_descriptor_pool_to_host_u64(descriptorPool));
++    }
++    writeStreamVal(&ptr, setCount);
++    for (VkDescriptorSetLayout setLayout : commit.setLayouts) {
++        writeStreamVal(&ptr, gfxstream_vk_descriptor_set_layout_to_host_u64(setLayout));
++    }
++    writeStreamBytes(&ptr, commit.setPoolIds.data(), setCount * sizeof(uint64_t));
++    writeStreamBytes(&ptr, commit.setWhichPool.data(), setCount * sizeof(uint32_t));
++    writeStreamBytes(&ptr, commit.setPendingAllocation.data(), setCount * sizeof(uint32_t));
++    writeStreamBytes(&ptr, commit.setFirstWrite.data(), setCount * sizeof(uint32_t));
++    writeStreamVal(&ptr, commit.writeCount);
++    stream->flush();
++    if (commit.writesSize) stream->writeLarge(commit.writes.data(), commit.writesSize);
++}
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+index 368533a..10c6968 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+@@ -8,6 +8,22 @@
+     void incRef();
+     bool decRef();
+     std::string getPacketContents(const uint8_t* ptr, size_t len);
++
++    // The arguments of vkQueueCommitDescriptorSetUpdatesGOOGLE, with the descriptor writes already
++    // in wire format. Kept between commits so that building one does not allocate.
++    struct DescriptorCommit {
++        std::vector<VkDescriptorPool> pools;
++        std::vector<VkDescriptorSetLayout> setLayouts;
++        std::vector<uint64_t> setPoolIds;
++        std::vector<uint32_t> setWhichPool;
++        std::vector<uint32_t> setPendingAllocation;
++        std::vector<uint32_t> setFirstWrite;
++        std::vector<uint8_t> writes;
++        size_t writesSize = 0;
++        uint32_t writeCount = 0;
++    };
++    void addDescriptorWrite(const VkWriteDescriptorSet& write, DescriptorCommit& commit);
++    void sendDescriptorCommit(VkQueue queue, uint32_t seqno, const DescriptorCommit& commit);
+     uint32_t refCount = 1;
+     #define POOL_CLEAR_INTERVAL 10
+     uint32_t encodeCount = 0;
+diff --git a/src/gfxstream/guest/vulkan_enc/autogenerated/VkEncoder.h b/src/gfxstream/guest/vulkan_enc/autogenerated/VkEncoder.h
+index 0e6a49e..97db207 100644
+--- a/src/gfxstream/guest/vulkan_enc/autogenerated/VkEncoder.h
++++ b/src/gfxstream/guest/vulkan_enc/autogenerated/VkEncoder.h
+@@ -31,6 +31,7 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include <memory>
++#include <vector>
+ 
+ #include "goldfish_vk_private_defs.h"
+ #include "vk_android_native_buffer_gfxstream.h"
+diff --git a/src/gfxstream/guest/vulkan_enc/autogenerated/func_table.cpp b/src/gfxstream/guest/vulkan_enc/autogenerated/func_table.cpp
+index 237f96b..b075575 100644
+--- a/src/gfxstream/guest/vulkan_enc/autogenerated/func_table.cpp
++++ b/src/gfxstream/guest/vulkan_enc/autogenerated/func_table.cpp
+@@ -631,8 +631,9 @@ VkResult gfxstream_vk_CreateBufferView(VkDevice device, const VkBufferViewCreate
+     MESA_TRACE_SCOPE("vkCreateBufferView");
+     VkResult vkCreateBufferView_VkResult_return = (VkResult)0;
+     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+-    vkCreateBufferView_VkResult_return =
+-        vkEnc->vkCreateBufferView(device, pCreateInfo, pAllocator, pView, true /* do lock */);
++    auto resources = gfxstream::vk::ResourceTracker::get();
++    vkCreateBufferView_VkResult_return = resources->on_vkCreateBufferView(
++        vkEnc, VK_SUCCESS, device, pCreateInfo, pAllocator, pView);
+     return vkCreateBufferView_VkResult_return;
+ }
+ void gfxstream_vk_DestroyBufferView(VkDevice device, VkBufferView bufferView,
+@@ -642,7 +643,8 @@ void gfxstream_vk_DestroyBufferView(VkDevice device, VkBufferView bufferView,
+         return;
+     }
+     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+-    vkEnc->vkDestroyBufferView(device, bufferView, pAllocator, true /* do lock */);
++    auto resources = gfxstream::vk::ResourceTracker::get();
++    resources->on_vkDestroyBufferView(vkEnc, device, bufferView, pAllocator);
+ }
+ VkResult gfxstream_vk_CreateShaderModule(VkDevice device,
+                                          const VkShaderModuleCreateInfo* pCreateInfo,
+diff --git a/src/gfxstream/guest/vulkan_enc/gfxstream_vk_private.h b/src/gfxstream/guest/vulkan_enc/gfxstream_vk_private.h
+index 469abf1..720eaed 100644
+--- a/src/gfxstream/guest/vulkan_enc/gfxstream_vk_private.h
++++ b/src/gfxstream/guest/vulkan_enc/gfxstream_vk_private.h
+@@ -316,11 +316,31 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(gfxstream_vk_buffer_collection_fuchsia, base,
+ GFXSTREAM_DECLARE_VK_OBJECT(gfxstream_vk_buffer_collection_fuchsia, VkBufferCollectionFUCHSIA)
+ #endif
+ 
++// Everything that defines a buffer view, apart from the buffer itself.
++struct gfxstream_vk_buffer_view_key {
++    VkDeviceSize offset = 0;
++    VkDeviceSize range = 0;
++    VkFlags64 usage = 0;
++    VkFormat format = VK_FORMAT_UNDEFINED;
++    VkBufferViewCreateFlags flags = 0;
++
++    bool operator==(const gfxstream_vk_buffer_view_key& o) const {
++        return offset == o.offset && range == o.range && usage == o.usage && format == o.format &&
++               flags == o.flags;
++    }
++};
++
+ struct gfxstream_vk_buffer_view {
+     // Must be first member.
+     struct vk_object_base base;
+     struct gfxstream_vk_object_common common;
+     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
++
++    // Set if the view can be handed out again after the application destroyed it.
++    bool reusable = false;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    std::weak_ptr<bool> bufferAlive;
++    gfxstream_vk_buffer_view_key key;
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(gfxstream_vk_buffer_view, base, VkBufferView,
+                                VK_OBJECT_TYPE_BUFFER_VIEW)
+diff --git a/src/util/perf/cpu_trace.h b/src/util/perf/cpu_trace.h
+index 859cefa..1b6adfd 100644
+--- a/src/util/perf/cpu_trace.h
++++ b/src/util/perf/cpu_trace.h
+@@ -95,7 +95,9 @@ struct mesa_trace_flow {
+ 
+ #endif /* HAVE_SYSPROF */
+ 
+-#if __has_attribute(cleanup) && __has_attribute(unused)
++/* Without a tracing backend the scope would still format its name on every call. */
++#if __has_attribute(cleanup) && __has_attribute(unused) &&                   \
++   (defined(HAVE_PERFETTO) || defined(HAVE_GPUVIS) || defined(HAVE_SYSPROF))
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -210,7 +212,7 @@ _mesa_trace_scope_end(UNUSED struct _mesa_trace_scope *scope)
+ #define _MESA_TRACE_SCOPE_FLOW(cond, func, id)
+ #define _MESA_TRACE_SCOPE_NAME(cond, name)
+ 
+-#endif /* __has_attribute(cleanup) && __has_attribute(unused) */
++#endif /* tracing backend */
+ 
+ #define MESA_TRACE_SCOPE(format, ...) _MESA_TRACE_SCOPE(true, format, ##__VA_ARGS__)
+ #define MESA_TRACE_SCOPE_FLOW(name, id) _MESA_TRACE_SCOPE_FLOW(true, name, id)
+-- 
+2.43.0
+

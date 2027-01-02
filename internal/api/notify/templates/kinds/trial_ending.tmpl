@@ -1,6 +1,7 @@
+{{define "preheader"}}{{if .P.Has "charge_at"}}We charge {{if .P.Has "amount_cents"}}{{.P.Money "amount_cents"}} {{end}}on {{.P.Date "charge_at"}}.{{else}}Your {{.P.Plan "plan"}} plan continues after your free week.{{end}}{{end}}
 {{define "heading"}}Your free week ends soon{{end}}
-{{define "body"}}{{if .P.Has "charge_at"}}On {{.P.Date "charge_at"}} we charge {{if .P.Has "amount_cents"}}{{.P.Money "amount_cents"}} {{end}}for {{.P.Plan "plan"}}, and the plan continues.{{else}}At the end of your free week we charge {{if .P.Has "amount_cents"}}{{.P.Money "amount_cents"}} {{end}}for {{.P.Plan "plan"}}, and the plan continues.{{end}}
+{{define "body"}}{{if .P.Has "charge_at"}}On {{.P.Date "charge_at"}} we charge {{if .P.Has "amount_cents"}}{{.P.Money "amount_cents"}} {{end}}for {{.P.Plan "plan"}}, and your plan continues.{{else}}At the end of your free week we charge {{if .P.Has "amount_cents"}}{{.P.Money "amount_cents"}} {{end}}for {{.P.Plan "plan"}}, and your plan continues.{{end}}
 
-To cancel before then, open your plan page. The plan then ends with the free week: your machines stop and their snapshots are kept 30 days.{{end}}
-{{define "link_label"}}Your plan{{end}}
+Cancel on your plan page before then if you do not want to continue. We stop your machines at the end of the week and keep their snapshots for 30 days.{{end}}
+{{define "link_label"}}Manage your plan{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}

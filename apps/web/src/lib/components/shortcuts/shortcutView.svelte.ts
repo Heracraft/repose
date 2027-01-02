@@ -60,7 +60,8 @@ const WHEN_TAGS: Record<string, string> = {
 	'in an empty composer': 'empty composer',
 	'in composer': 'composer',
 	'when a side pane is open': 'side pane open',
-	'while finding in thread': 'find open'
+	'while finding in thread': 'find open',
+	'when the agent staged items': 'items from agent'
 };
 
 export function whenTag(entry: Pick<ResolvedShortcutEntry, 'when'>): string {

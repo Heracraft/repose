@@ -34,12 +34,16 @@ func (m *Manager) gpuReady() bool {
 	return m.cfg.Owned && m.cfg.GPUCapable
 }
 
-// isGPUActiveSaveErr reports whether a vm.snapshot refusal came from repose-vm
-// refusing to freeze while a guest process holds mapped GPU VRAM (DECISIONS I-2808).
-// Unlike a macOS locked-screen save failure, this is guest-local and must not
+// isGPUActiveSaveErr reports whether a vm.snapshot refusal is guest-local
+// (active mapped GPU VRAM per I-2808, or a Mac VM still attached to an NBD
+// root per I-2694). Unlike a macOS locked-screen save failure, these must not
 // revoke host-wide save capability via saveFailed.
 func isGPUActiveSaveErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "gpu_active")
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "gpu_active") || strings.Contains(s, "nbd_root")
 }
 
 // pushHostPorts reconciles host-localhost port sharing on a booted or

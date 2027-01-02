@@ -82,7 +82,7 @@ func (x PresignSnapshotRequest_Op) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PresignSnapshotRequest_Op.Descriptor instead.
 func (PresignSnapshotRequest_Op) EnumDescriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{105, 0}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{108, 0}
 }
 
 type HostInfo struct {
@@ -1250,12 +1250,19 @@ type Hello struct {
 	// already-registered hosts populate hosts.{provider,region,sku,cpu_model}
 	// on reconnect without re-registering (DECISIONS I-2592). Empty from an
 	// older hostd keeps the recorded values.
-	Provider      string `protobuf:"bytes,18,opt,name=provider,proto3" json:"provider,omitempty"`
-	Region        string `protobuf:"bytes,19,opt,name=region,proto3" json:"region,omitempty"`
-	Sku           string `protobuf:"bytes,20,opt,name=sku,proto3" json:"sku,omitempty"`
-	CpuModel      string `protobuf:"bytes,21,opt,name=cpu_model,json=cpuModel,proto3" json:"cpu_model,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Provider string `protobuf:"bytes,18,opt,name=provider,proto3" json:"provider,omitempty"`
+	Region   string `protobuf:"bytes,19,opt,name=region,proto3" json:"region,omitempty"`
+	Sku      string `protobuf:"bytes,20,opt,name=sku,proto3" json:"sku,omitempty"`
+	CpuModel string `protobuf:"bytes,21,opt,name=cpu_model,json=cpuModel,proto3" json:"cpu_model,omitempty"`
+	// Owned-host local SSH edge (DECISIONS I-3041): private LAN and VPN
+	// ip:port endpoints hostd currently listens on (RFC1918, CGNAT/Tailscale,
+	// IPv6 ULA only, never 0.0.0.0 or public IPs) and hostd's OpenSSH host
+	// public key for api to certify as <host-id>.host.repose. Ignored on
+	// fleet hosts; empty from older hostd binaries.
+	LocalAddrs      []string `protobuf:"bytes,37,rep,name=local_addrs,json=localAddrs,proto3" json:"local_addrs,omitempty"`
+	LocalEdgeSshPub string   `protobuf:"bytes,38,opt,name=local_edge_ssh_pub,json=localEdgeSshPub,proto3" json:"local_edge_ssh_pub,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1484,6 +1491,20 @@ func (x *Hello) GetCpuModel() string {
 	return ""
 }
 
+func (x *Hello) GetLocalAddrs() []string {
+	if x != nil {
+		return x.LocalAddrs
+	}
+	return nil
+}
+
+func (x *Hello) GetLocalEdgeSshPub() string {
+	if x != nil {
+		return x.LocalEdgeSshPub
+	}
+	return ""
+}
+
 // UpdateReport is repose-hostd-update's last-result.json (DECISIONS
 // I-2063): outcome is updated, rolled_back or selftest_failed; version is
 // the release it tried, from the one it replaced; at is unix seconds.
@@ -1592,10 +1613,13 @@ type Heartbeat struct {
 	// `no_room`, `error`), the owner's persisted choice (`on`, `off`, empty),
 	// active model id, and whether the binary + model are installed and ready
 	// (DECISIONS I-2819). Empty and false from hosts without `host_voice`.
-	VoiceState    string `protobuf:"bytes,33,opt,name=voice_state,json=voiceState,proto3" json:"voice_state,omitempty"`
-	VoiceChoice   string `protobuf:"bytes,34,opt,name=voice_choice,json=voiceChoice,proto3" json:"voice_choice,omitempty"`
-	VoiceModel    string `protobuf:"bytes,35,opt,name=voice_model,json=voiceModel,proto3" json:"voice_model,omitempty"`
-	VoiceReady    bool   `protobuf:"varint,36,opt,name=voice_ready,json=voiceReady,proto3" json:"voice_ready,omitempty"`
+	VoiceState  string `protobuf:"bytes,33,opt,name=voice_state,json=voiceState,proto3" json:"voice_state,omitempty"`
+	VoiceChoice string `protobuf:"bytes,34,opt,name=voice_choice,json=voiceChoice,proto3" json:"voice_choice,omitempty"`
+	VoiceModel  string `protobuf:"bytes,35,opt,name=voice_model,json=voiceModel,proto3" json:"voice_model,omitempty"`
+	VoiceReady  bool   `protobuf:"varint,36,opt,name=voice_ready,json=voiceReady,proto3" json:"voice_ready,omitempty"`
+	// Hello's local_addrs, updated on DHCP or VPN interface changes
+	// (DECISIONS I-3041). Ignored on fleet hosts.
+	LocalAddrs    []string `protobuf:"bytes,37,rep,name=local_addrs,json=localAddrs,proto3" json:"local_addrs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1754,6 +1778,13 @@ func (x *Heartbeat) GetVoiceReady() bool {
 		return x.VoiceReady
 	}
 	return false
+}
+
+func (x *Heartbeat) GetLocalAddrs() []string {
+	if x != nil {
+		return x.LocalAddrs
+	}
+	return nil
 }
 
 type Secret struct {
@@ -2992,8 +3023,15 @@ type StopGuest struct {
 	// frozen, stop snapshots the already-synced volume and discards the
 	// encrypted rest save without thawing the VM first.
 	DiscardRestSave bool `protobuf:"varint,4,opt,name=discard_rest_save,json=discardRestSave,proto3" json:"discard_rest_save,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// prev_blob_path (DECISIONS I-3046): newest live snapshot blob path for
+	// incremental chunk index seeding when hostd has no local index.
+	PrevBlobPath string `protobuf:"bytes,5,opt,name=prev_blob_path,json=prevBlobPath,proto3" json:"prev_blob_path,omitempty"`
+	// use_remote_store (DECISIONS I-3046): on an owned host with a remote
+	// snapshot store, upload the stop snapshot through PresignSnapshot instead
+	// of local FileBlob.
+	UseRemoteStore bool `protobuf:"varint,6,opt,name=use_remote_store,json=useRemoteStore,proto3" json:"use_remote_store,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StopGuest) Reset() {
@@ -3050,6 +3088,20 @@ func (x *StopGuest) GetTimeoutS() uint32 {
 func (x *StopGuest) GetDiscardRestSave() bool {
 	if x != nil {
 		return x.DiscardRestSave
+	}
+	return false
+}
+
+func (x *StopGuest) GetPrevBlobPath() string {
+	if x != nil {
+		return x.PrevBlobPath
+	}
+	return ""
+}
+
+func (x *StopGuest) GetUseRemoteStore() bool {
+	if x != nil {
+		return x.UseRemoteStore
 	}
 	return false
 }
@@ -3586,11 +3638,17 @@ func (x *ApplyConfig) GetMenu() *MenuSpec {
 }
 
 type Snapshot struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
-	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	GuestId string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
+	Reason  string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// prev_blob_path (DECISIONS I-3046): newest live snapshot blob path for
+	// incremental chunk index seeding when hostd has no local index.
+	PrevBlobPath string `protobuf:"bytes,3,opt,name=prev_blob_path,json=prevBlobPath,proto3" json:"prev_blob_path,omitempty"`
+	// use_remote_store (DECISIONS I-3046): on an owned host with a remote
+	// snapshot store, upload through PresignSnapshot instead of local FileBlob.
+	UseRemoteStore bool `protobuf:"varint,4,opt,name=use_remote_store,json=useRemoteStore,proto3" json:"use_remote_store,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Snapshot) Reset() {
@@ -3637,6 +3695,20 @@ func (x *Snapshot) GetReason() string {
 	return ""
 }
 
+func (x *Snapshot) GetPrevBlobPath() string {
+	if x != nil {
+		return x.PrevBlobPath
+	}
+	return ""
+}
+
+func (x *Snapshot) GetUseRemoteStore() bool {
+	if x != nil {
+		return x.UseRemoteStore
+	}
+	return false
+}
+
 type Restore struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ProjectId     string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
@@ -3674,9 +3746,13 @@ type Restore struct {
 	// with grant none.
 	Connectors []*ConnectorDelivery `protobuf:"bytes,22,rep,name=connectors,proto3" json:"connectors,omitempty"`
 	// Whether the restored guest boots with virtualized Apple Silicon GPU.
-	Gpu           bool `protobuf:"varint,23,opt,name=gpu,proto3" json:"gpu,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Gpu bool `protobuf:"varint,23,opt,name=gpu,proto3" json:"gpu,omitempty"`
+	// use_remote_store (DECISIONS I-3046): on an owned host restoring a
+	// snapshot kept in a remote snapshot store, download through PresignSnapshot
+	// instead of local FileBlob.
+	UseRemoteStore bool `protobuf:"varint,24,opt,name=use_remote_store,json=useRemoteStore,proto3" json:"use_remote_store,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Restore) Reset() {
@@ -3866,6 +3942,13 @@ func (x *Restore) GetConnectors() []*ConnectorDelivery {
 func (x *Restore) GetGpu() bool {
 	if x != nil {
 		return x.Gpu
+	}
+	return false
+}
+
+func (x *Restore) GetUseRemoteStore() bool {
+	if x != nil {
+		return x.UseRemoteStore
 	}
 	return false
 }
@@ -4853,6 +4936,7 @@ type Command struct {
 	//	*Command_SetHostVoice
 	//	*Command_VoiceWarm
 	//	*Command_VoiceTranscribe
+	//	*Command_SyncLocalEdge
 	Cmd           isCommand_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5217,6 +5301,15 @@ func (x *Command) GetVoiceTranscribe() *VoiceTranscribe {
 	return nil
 }
 
+func (x *Command) GetSyncLocalEdge() *SyncLocalEdge {
+	if x != nil {
+		if x, ok := x.Cmd.(*Command_SyncLocalEdge); ok {
+			return x.SyncLocalEdge
+		}
+	}
+	return nil
+}
+
 type isCommand_Cmd interface {
 	isCommand_Cmd()
 }
@@ -5361,6 +5454,10 @@ type Command_VoiceTranscribe struct {
 	VoiceTranscribe *VoiceTranscribe `protobuf:"bytes,49,opt,name=voice_transcribe,json=voiceTranscribe,proto3,oneof"` // DECISIONS I-2819
 }
 
+type Command_SyncLocalEdge struct {
+	SyncLocalEdge *SyncLocalEdge `protobuf:"bytes,50,opt,name=sync_local_edge,json=syncLocalEdge,proto3,oneof"` // DECISIONS I-3041
+}
+
 func (*Command_CreateGuest) isCommand_Cmd() {}
 
 func (*Command_StartGuest) isCommand_Cmd() {}
@@ -5431,6 +5528,112 @@ func (*Command_VoiceWarm) isCommand_Cmd() {}
 
 func (*Command_VoiceTranscribe) isCommand_Cmd() {}
 
+func (*Command_SyncLocalEdge) isCommand_Cmd() {}
+
+// SyncLocalEdge delivers the account-scoped SSH verification state and signed
+// <host-id>.host.repose host certificate to an owned host advertising
+// "local_edge" (DECISIONS I-3041). Pushed on Hello and whenever a user
+// certificate of the owning account is revoked.
+type SyncLocalEdge struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Enabled        bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	UserCaPub      string                 `protobuf:"bytes,2,opt,name=user_ca_pub,json=userCaPub,proto3" json:"user_ca_pub,omitempty"`
+	HostCaPub      string                 `protobuf:"bytes,3,opt,name=host_ca_pub,json=hostCaPub,proto3" json:"host_ca_pub,omitempty"`
+	HostCert       string                 `protobuf:"bytes,4,opt,name=host_cert,json=hostCert,proto3" json:"host_cert,omitempty"`
+	OwnerId        string                 `protobuf:"bytes,5,opt,name=owner_id,json=ownerId,proto3" json:"owner_id,omitempty"`
+	OwnerHandle    string                 `protobuf:"bytes,6,opt,name=owner_handle,json=ownerHandle,proto3" json:"owner_handle,omitempty"`
+	RevokedSerials []int64                `protobuf:"varint,7,rep,packed,name=revoked_serials,json=revokedSerials,proto3" json:"revoked_serials,omitempty"`
+	SyncedAt       int64                  `protobuf:"varint,8,opt,name=synced_at,json=syncedAt,proto3" json:"synced_at,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SyncLocalEdge) Reset() {
+	*x = SyncLocalEdge{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[50]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SyncLocalEdge) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SyncLocalEdge) ProtoMessage() {}
+
+func (x *SyncLocalEdge) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[50]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SyncLocalEdge.ProtoReflect.Descriptor instead.
+func (*SyncLocalEdge) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{50}
+}
+
+func (x *SyncLocalEdge) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *SyncLocalEdge) GetUserCaPub() string {
+	if x != nil {
+		return x.UserCaPub
+	}
+	return ""
+}
+
+func (x *SyncLocalEdge) GetHostCaPub() string {
+	if x != nil {
+		return x.HostCaPub
+	}
+	return ""
+}
+
+func (x *SyncLocalEdge) GetHostCert() string {
+	if x != nil {
+		return x.HostCert
+	}
+	return ""
+}
+
+func (x *SyncLocalEdge) GetOwnerId() string {
+	if x != nil {
+		return x.OwnerId
+	}
+	return ""
+}
+
+func (x *SyncLocalEdge) GetOwnerHandle() string {
+	if x != nil {
+		return x.OwnerHandle
+	}
+	return ""
+}
+
+func (x *SyncLocalEdge) GetRevokedSerials() []int64 {
+	if x != nil {
+		return x.RevokedSerials
+	}
+	return nil
+}
+
+func (x *SyncLocalEdge) GetSyncedAt() int64 {
+	if x != nil {
+		return x.SyncedAt
+	}
+	return 0
+}
+
 // PrefetchBase asks an erofs host to warm base_image into its local image
 // cache in the background (DECISIONS I-2108), so the next CreateGuest or
 // StartGuest on that base starts without waiting on a multi-gigabyte download.
@@ -5444,7 +5647,7 @@ type PrefetchBase struct {
 
 func (x *PrefetchBase) Reset() {
 	*x = PrefetchBase{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[50]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5456,7 +5659,7 @@ func (x *PrefetchBase) String() string {
 func (*PrefetchBase) ProtoMessage() {}
 
 func (x *PrefetchBase) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[50]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5469,7 +5672,7 @@ func (x *PrefetchBase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrefetchBase.ProtoReflect.Descriptor instead.
 func (*PrefetchBase) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{50}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *PrefetchBase) GetBaseImage() *BaseImage {
@@ -5503,7 +5706,7 @@ type SetLayer struct {
 
 func (x *SetLayer) Reset() {
 	*x = SetLayer{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[51]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5515,7 +5718,7 @@ func (x *SetLayer) String() string {
 func (*SetLayer) ProtoMessage() {}
 
 func (x *SetLayer) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[51]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5528,7 +5731,7 @@ func (x *SetLayer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetLayer.ProtoReflect.Descriptor instead.
 func (*SetLayer) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{51}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *SetLayer) GetReleases() []*LayerRelease {
@@ -5583,7 +5786,7 @@ type LayerRelease struct {
 
 func (x *LayerRelease) Reset() {
 	*x = LayerRelease{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[52]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5595,7 +5798,7 @@ func (x *LayerRelease) String() string {
 func (*LayerRelease) ProtoMessage() {}
 
 func (x *LayerRelease) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[52]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5608,7 +5811,7 @@ func (x *LayerRelease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LayerRelease.ProtoReflect.Descriptor instead.
 func (*LayerRelease) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{52}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *LayerRelease) GetVersion() string {
@@ -5661,7 +5864,7 @@ type SetWorkspaceBinary struct {
 
 func (x *SetWorkspaceBinary) Reset() {
 	*x = SetWorkspaceBinary{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[53]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5673,7 +5876,7 @@ func (x *SetWorkspaceBinary) String() string {
 func (*SetWorkspaceBinary) ProtoMessage() {}
 
 func (x *SetWorkspaceBinary) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[53]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5686,7 +5889,7 @@ func (x *SetWorkspaceBinary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetWorkspaceBinary.ProtoReflect.Descriptor instead.
 func (*SetWorkspaceBinary) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{53}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *SetWorkspaceBinary) GetManifestJson() []byte {
@@ -5727,7 +5930,7 @@ type RestartHost struct {
 
 func (x *RestartHost) Reset() {
 	*x = RestartHost{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[54]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5739,7 +5942,7 @@ func (x *RestartHost) String() string {
 func (*RestartHost) ProtoMessage() {}
 
 func (x *RestartHost) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[54]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5752,7 +5955,7 @@ func (x *RestartHost) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartHost.ProtoReflect.Descriptor instead.
 func (*RestartHost) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{54}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *RestartHost) GetForce() bool {
@@ -5775,7 +5978,7 @@ type SetUpdateHold struct {
 
 func (x *SetUpdateHold) Reset() {
 	*x = SetUpdateHold{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[55]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5787,7 +5990,7 @@ func (x *SetUpdateHold) String() string {
 func (*SetUpdateHold) ProtoMessage() {}
 
 func (x *SetUpdateHold) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[55]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5800,7 +6003,7 @@ func (x *SetUpdateHold) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetUpdateHold.ProtoReflect.Descriptor instead.
 func (*SetUpdateHold) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{55}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *SetUpdateHold) GetUntilUnix() int64 {
@@ -5823,7 +6026,7 @@ type SetHostFreeze struct {
 
 func (x *SetHostFreeze) Reset() {
 	*x = SetHostFreeze{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[56]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5835,7 +6038,7 @@ func (x *SetHostFreeze) String() string {
 func (*SetHostFreeze) ProtoMessage() {}
 
 func (x *SetHostFreeze) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[56]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5848,7 +6051,7 @@ func (x *SetHostFreeze) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetHostFreeze.ProtoReflect.Descriptor instead.
 func (*SetHostFreeze) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{56}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *SetHostFreeze) GetFreeze() string {
@@ -5871,7 +6074,7 @@ type SetHostVoice struct {
 
 func (x *SetHostVoice) Reset() {
 	*x = SetHostVoice{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[57]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5883,7 +6086,7 @@ func (x *SetHostVoice) String() string {
 func (*SetHostVoice) ProtoMessage() {}
 
 func (x *SetHostVoice) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[57]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5896,7 +6099,7 @@ func (x *SetHostVoice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetHostVoice.ProtoReflect.Descriptor instead.
 func (*SetHostVoice) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{57}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *SetHostVoice) GetVoice() string {
@@ -5919,7 +6122,7 @@ type VoiceWarm struct {
 
 func (x *VoiceWarm) Reset() {
 	*x = VoiceWarm{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[58]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5931,7 +6134,7 @@ func (x *VoiceWarm) String() string {
 func (*VoiceWarm) ProtoMessage() {}
 
 func (x *VoiceWarm) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[58]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5944,7 +6147,7 @@ func (x *VoiceWarm) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceWarm.ProtoReflect.Descriptor instead.
 func (*VoiceWarm) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{58}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *VoiceWarm) GetModel() string {
@@ -5976,7 +6179,7 @@ type VoiceTranscribe struct {
 
 func (x *VoiceTranscribe) Reset() {
 	*x = VoiceTranscribe{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[59]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5988,7 +6191,7 @@ func (x *VoiceTranscribe) String() string {
 func (*VoiceTranscribe) ProtoMessage() {}
 
 func (x *VoiceTranscribe) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[59]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6001,7 +6204,7 @@ func (x *VoiceTranscribe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceTranscribe.ProtoReflect.Descriptor instead.
 func (*VoiceTranscribe) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{59}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *VoiceTranscribe) GetAudioWav() []byte {
@@ -6038,7 +6241,7 @@ type SetAgentPacks struct {
 
 func (x *SetAgentPacks) Reset() {
 	*x = SetAgentPacks{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[60]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6050,7 +6253,7 @@ func (x *SetAgentPacks) String() string {
 func (*SetAgentPacks) ProtoMessage() {}
 
 func (x *SetAgentPacks) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[60]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6063,7 +6266,7 @@ func (x *SetAgentPacks) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAgentPacks.ProtoReflect.Descriptor instead.
 func (*SetAgentPacks) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{60}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *SetAgentPacks) GetAgents() []*AgentPackWish {
@@ -6086,7 +6289,7 @@ type AgentPackWish struct {
 
 func (x *AgentPackWish) Reset() {
 	*x = AgentPackWish{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[61]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6098,7 +6301,7 @@ func (x *AgentPackWish) String() string {
 func (*AgentPackWish) ProtoMessage() {}
 
 func (x *AgentPackWish) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[61]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6111,7 +6314,7 @@ func (x *AgentPackWish) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentPackWish.ProtoReflect.Descriptor instead.
 func (*AgentPackWish) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{61}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *AgentPackWish) GetAgent() string {
@@ -6160,7 +6363,7 @@ type AgentPackRelease struct {
 
 func (x *AgentPackRelease) Reset() {
 	*x = AgentPackRelease{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[62]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6172,7 +6375,7 @@ func (x *AgentPackRelease) String() string {
 func (*AgentPackRelease) ProtoMessage() {}
 
 func (x *AgentPackRelease) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[62]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6185,7 +6388,7 @@ func (x *AgentPackRelease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentPackRelease.ProtoReflect.Descriptor instead.
 func (*AgentPackRelease) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{62}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *AgentPackRelease) GetVersion() string {
@@ -6223,7 +6426,7 @@ type DeleteSnapshot struct {
 
 func (x *DeleteSnapshot) Reset() {
 	*x = DeleteSnapshot{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[63]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6235,7 +6438,7 @@ func (x *DeleteSnapshot) String() string {
 func (*DeleteSnapshot) ProtoMessage() {}
 
 func (x *DeleteSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[63]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6248,7 +6451,7 @@ func (x *DeleteSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSnapshot.ProtoReflect.Descriptor instead.
 func (*DeleteSnapshot) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{63}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *DeleteSnapshot) GetBlobPath() string {
@@ -6277,7 +6480,7 @@ type Error struct {
 
 func (x *Error) Reset() {
 	*x = Error{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[64]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6289,7 +6492,7 @@ func (x *Error) String() string {
 func (*Error) ProtoMessage() {}
 
 func (x *Error) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[64]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6302,7 +6505,7 @@ func (x *Error) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Error.ProtoReflect.Descriptor instead.
 func (*Error) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{64}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *Error) GetCode() string {
@@ -6370,7 +6573,7 @@ type Result struct {
 
 func (x *Result) Reset() {
 	*x = Result{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[65]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6382,7 +6585,7 @@ func (x *Result) String() string {
 func (*Result) ProtoMessage() {}
 
 func (x *Result) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[65]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6395,7 +6598,7 @@ func (x *Result) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Result.ProtoReflect.Descriptor instead.
 func (*Result) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{65}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *Result) GetCommandId() string {
@@ -6682,7 +6885,7 @@ type VoiceWarmResult struct {
 
 func (x *VoiceWarmResult) Reset() {
 	*x = VoiceWarmResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[66]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6694,7 +6897,7 @@ func (x *VoiceWarmResult) String() string {
 func (*VoiceWarmResult) ProtoMessage() {}
 
 func (x *VoiceWarmResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[66]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6707,7 +6910,7 @@ func (x *VoiceWarmResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceWarmResult.ProtoReflect.Descriptor instead.
 func (*VoiceWarmResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{66}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *VoiceWarmResult) GetReady() bool {
@@ -6745,7 +6948,7 @@ type VoiceTranscribeResult struct {
 
 func (x *VoiceTranscribeResult) Reset() {
 	*x = VoiceTranscribeResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[67]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6757,7 +6960,7 @@ func (x *VoiceTranscribeResult) String() string {
 func (*VoiceTranscribeResult) ProtoMessage() {}
 
 func (x *VoiceTranscribeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[67]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6770,7 +6973,7 @@ func (x *VoiceTranscribeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VoiceTranscribeResult.ProtoReflect.Descriptor instead.
 func (*VoiceTranscribeResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{67}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *VoiceTranscribeResult) GetTranscript() string {
@@ -6820,7 +7023,7 @@ type RestartResult struct {
 
 func (x *RestartResult) Reset() {
 	*x = RestartResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[68]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6832,7 +7035,7 @@ func (x *RestartResult) String() string {
 func (*RestartResult) ProtoMessage() {}
 
 func (x *RestartResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[68]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6845,7 +7048,7 @@ func (x *RestartResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartResult.ProtoReflect.Descriptor instead.
 func (*RestartResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{68}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *RestartResult) GetParked() uint32 {
@@ -6903,7 +7106,7 @@ type BootTimings struct {
 
 func (x *BootTimings) Reset() {
 	*x = BootTimings{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[69]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6915,7 +7118,7 @@ func (x *BootTimings) String() string {
 func (*BootTimings) ProtoMessage() {}
 
 func (x *BootTimings) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[69]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6928,7 +7131,7 @@ func (x *BootTimings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootTimings.ProtoReflect.Descriptor instead.
 func (*BootTimings) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{69}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *BootTimings) GetVolumeMs() uint32 {
@@ -6999,7 +7202,7 @@ type CreateResult struct {
 
 func (x *CreateResult) Reset() {
 	*x = CreateResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[70]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7011,7 +7214,7 @@ func (x *CreateResult) String() string {
 func (*CreateResult) ProtoMessage() {}
 
 func (x *CreateResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[70]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7024,7 +7227,7 @@ func (x *CreateResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateResult.ProtoReflect.Descriptor instead.
 func (*CreateResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{70}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *CreateResult) GetGuestIp() string {
@@ -7092,7 +7295,7 @@ type VmSize struct {
 
 func (x *VmSize) Reset() {
 	*x = VmSize{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[71]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7104,7 +7307,7 @@ func (x *VmSize) String() string {
 func (*VmSize) ProtoMessage() {}
 
 func (x *VmSize) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[71]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7117,7 +7320,7 @@ func (x *VmSize) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmSize.ProtoReflect.Descriptor instead.
 func (*VmSize) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{71}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *VmSize) GetVcpus() uint32 {
@@ -7155,6 +7358,68 @@ func (x *VmSize) GetFullMemMib() uint64 {
 // be written (`<code>: <message>`, hostd's words; DECISIONS I-1636): the
 // stop is ok, the guest is stopped with its volume intact, and there is no
 // blob. Empty from a hostd before it, which failed the whole stop instead.
+// SnapshotPackInfo identifies one content-addressed pack blob referenced by a
+// chunked incremental snapshot manifest (DECISIONS I-3046).
+type SnapshotPackInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	BlobPath      string                 `protobuf:"bytes,1,opt,name=blob_path,json=blobPath,proto3" json:"blob_path,omitempty"`
+	Bytes         uint64                 `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotPackInfo) Reset() {
+	*x = SnapshotPackInfo{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[73]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotPackInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotPackInfo) ProtoMessage() {}
+
+func (x *SnapshotPackInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[73]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotPackInfo.ProtoReflect.Descriptor instead.
+func (*SnapshotPackInfo) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{73}
+}
+
+func (x *SnapshotPackInfo) GetBlobPath() string {
+	if x != nil {
+		return x.BlobPath
+	}
+	return ""
+}
+
+func (x *SnapshotPackInfo) GetBytes() uint64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *SnapshotPackInfo) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
 type StopResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SnapshotId    string                 `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
@@ -7164,13 +7429,17 @@ type StopResult struct {
 	BaseVersion   string                 `protobuf:"bytes,5,opt,name=base_version,json=baseVersion,proto3" json:"base_version,omitempty"`
 	SnapshotError string                 `protobuf:"bytes,6,opt,name=snapshot_error,json=snapshotError,proto3" json:"snapshot_error,omitempty"`
 	PowerCut      bool                   `protobuf:"varint,7,opt,name=power_cut,json=powerCut,proto3" json:"power_cut,omitempty"`
+	Format        string                 `protobuf:"bytes,8,opt,name=format,proto3" json:"format,omitempty"`
+	UploadedBytes uint64                 `protobuf:"varint,9,opt,name=uploaded_bytes,json=uploadedBytes,proto3" json:"uploaded_bytes,omitempty"`
+	LogicalBytes  uint64                 `protobuf:"varint,10,opt,name=logical_bytes,json=logicalBytes,proto3" json:"logical_bytes,omitempty"`
+	Packs         []*SnapshotPackInfo    `protobuf:"bytes,11,rep,name=packs,proto3" json:"packs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StopResult) Reset() {
 	*x = StopResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[72]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7182,7 +7451,7 @@ func (x *StopResult) String() string {
 func (*StopResult) ProtoMessage() {}
 
 func (x *StopResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[72]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7195,7 +7464,7 @@ func (x *StopResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopResult.ProtoReflect.Descriptor instead.
 func (*StopResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{72}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *StopResult) GetSnapshotId() string {
@@ -7247,6 +7516,34 @@ func (x *StopResult) GetPowerCut() bool {
 	return false
 }
 
+func (x *StopResult) GetFormat() string {
+	if x != nil {
+		return x.Format
+	}
+	return ""
+}
+
+func (x *StopResult) GetUploadedBytes() uint64 {
+	if x != nil {
+		return x.UploadedBytes
+	}
+	return 0
+}
+
+func (x *StopResult) GetLogicalBytes() uint64 {
+	if x != nil {
+		return x.LogicalBytes
+	}
+	return 0
+}
+
+func (x *StopResult) GetPacks() []*SnapshotPackInfo {
+	if x != nil {
+		return x.Packs
+	}
+	return nil
+}
+
 type BuildResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SystemClosure string                 `protobuf:"bytes,1,opt,name=system_closure,json=systemClosure,proto3" json:"system_closure,omitempty"`
@@ -7258,7 +7555,7 @@ type BuildResult struct {
 
 func (x *BuildResult) Reset() {
 	*x = BuildResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[73]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7270,7 +7567,7 @@ func (x *BuildResult) String() string {
 func (*BuildResult) ProtoMessage() {}
 
 func (x *BuildResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[73]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7283,7 +7580,7 @@ func (x *BuildResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildResult.ProtoReflect.Descriptor instead.
 func (*BuildResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{73}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *BuildResult) GetSystemClosure() string {
@@ -7317,7 +7614,7 @@ type ApplyResult struct {
 
 func (x *ApplyResult) Reset() {
 	*x = ApplyResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[74]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7329,7 +7626,7 @@ func (x *ApplyResult) String() string {
 func (*ApplyResult) ProtoMessage() {}
 
 func (x *ApplyResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[74]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7342,7 +7639,7 @@ func (x *ApplyResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyResult.ProtoReflect.Descriptor instead.
 func (*ApplyResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{74}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *ApplyResult) GetRebooted() bool {
@@ -7390,7 +7687,7 @@ type StartResult struct {
 
 func (x *StartResult) Reset() {
 	*x = StartResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[75]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7402,7 +7699,7 @@ func (x *StartResult) String() string {
 func (*StartResult) ProtoMessage() {}
 
 func (x *StartResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[75]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7415,7 +7712,7 @@ func (x *StartResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartResult.ProtoReflect.Descriptor instead.
 func (*StartResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{75}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *StartResult) GetBootedClosure() string {
@@ -7495,13 +7792,18 @@ type SnapshotResult struct {
 	Bytes         uint64                 `protobuf:"varint,3,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	Sha256        string                 `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
 	BaseVersion   string                 `protobuf:"bytes,5,opt,name=base_version,json=baseVersion,proto3" json:"base_version,omitempty"`
+	Format        string                 `protobuf:"bytes,6,opt,name=format,proto3" json:"format,omitempty"`
+	UploadedBytes uint64                 `protobuf:"varint,7,opt,name=uploaded_bytes,json=uploadedBytes,proto3" json:"uploaded_bytes,omitempty"`
+	LogicalBytes  uint64                 `protobuf:"varint,8,opt,name=logical_bytes,json=logicalBytes,proto3" json:"logical_bytes,omitempty"`
+	Unchanged     bool                   `protobuf:"varint,9,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
+	Packs         []*SnapshotPackInfo    `protobuf:"bytes,10,rep,name=packs,proto3" json:"packs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotResult) Reset() {
 	*x = SnapshotResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[76]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7513,7 +7815,7 @@ func (x *SnapshotResult) String() string {
 func (*SnapshotResult) ProtoMessage() {}
 
 func (x *SnapshotResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[76]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7526,7 +7828,7 @@ func (x *SnapshotResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotResult.ProtoReflect.Descriptor instead.
 func (*SnapshotResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{76}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *SnapshotResult) GetSnapshotId() string {
@@ -7564,6 +7866,41 @@ func (x *SnapshotResult) GetBaseVersion() string {
 	return ""
 }
 
+func (x *SnapshotResult) GetFormat() string {
+	if x != nil {
+		return x.Format
+	}
+	return ""
+}
+
+func (x *SnapshotResult) GetUploadedBytes() uint64 {
+	if x != nil {
+		return x.UploadedBytes
+	}
+	return 0
+}
+
+func (x *SnapshotResult) GetLogicalBytes() uint64 {
+	if x != nil {
+		return x.LogicalBytes
+	}
+	return 0
+}
+
+func (x *SnapshotResult) GetUnchanged() bool {
+	if x != nil {
+		return x.Unchanged
+	}
+	return false
+}
+
+func (x *SnapshotResult) GetPacks() []*SnapshotPackInfo {
+	if x != nil {
+		return x.Packs
+	}
+	return nil
+}
+
 // PauseResult answers a PauseGuest. paused is false with why_not set
 // when the guest was not paused for a reason that is not a failure: it
 // has a command in flight, it is already paused, the host is going down,
@@ -7580,7 +7917,7 @@ type PauseResult struct {
 
 func (x *PauseResult) Reset() {
 	*x = PauseResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[77]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7592,7 +7929,7 @@ func (x *PauseResult) String() string {
 func (*PauseResult) ProtoMessage() {}
 
 func (x *PauseResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[77]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7605,7 +7942,7 @@ func (x *PauseResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseResult.ProtoReflect.Descriptor instead.
 func (*PauseResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{77}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *PauseResult) GetPaused() bool {
@@ -7646,7 +7983,7 @@ type WakeResult struct {
 
 func (x *WakeResult) Reset() {
 	*x = WakeResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[78]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7658,7 +7995,7 @@ func (x *WakeResult) String() string {
 func (*WakeResult) ProtoMessage() {}
 
 func (x *WakeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[78]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7671,7 +8008,7 @@ func (x *WakeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WakeResult.ProtoReflect.Descriptor instead.
 func (*WakeResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{78}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *WakeResult) GetWasResting() bool {
@@ -7713,7 +8050,7 @@ type FreezeResult struct {
 
 func (x *FreezeResult) Reset() {
 	*x = FreezeResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[79]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7725,7 +8062,7 @@ func (x *FreezeResult) String() string {
 func (*FreezeResult) ProtoMessage() {}
 
 func (x *FreezeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[79]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7738,7 +8075,7 @@ func (x *FreezeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreezeResult.ProtoReflect.Descriptor instead.
 func (*FreezeResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{79}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *FreezeResult) GetFrozen() bool {
@@ -7780,7 +8117,7 @@ type ExecResult struct {
 
 func (x *ExecResult) Reset() {
 	*x = ExecResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[80]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7792,7 +8129,7 @@ func (x *ExecResult) String() string {
 func (*ExecResult) ProtoMessage() {}
 
 func (x *ExecResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[80]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7805,7 +8142,7 @@ func (x *ExecResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecResult.ProtoReflect.Descriptor instead.
 func (*ExecResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{80}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *ExecResult) GetExitCode() int32 {
@@ -7843,7 +8180,7 @@ type SayResult struct {
 
 func (x *SayResult) Reset() {
 	*x = SayResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[81]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7855,7 +8192,7 @@ func (x *SayResult) String() string {
 func (*SayResult) ProtoMessage() {}
 
 func (x *SayResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[81]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7868,7 +8205,7 @@ func (x *SayResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SayResult.ProtoReflect.Descriptor instead.
 func (*SayResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{81}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *SayResult) GetState() string {
@@ -7904,7 +8241,7 @@ type StartAgentResult struct {
 
 func (x *StartAgentResult) Reset() {
 	*x = StartAgentResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[82]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7916,7 +8253,7 @@ func (x *StartAgentResult) String() string {
 func (*StartAgentResult) ProtoMessage() {}
 
 func (x *StartAgentResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[82]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7929,7 +8266,7 @@ func (x *StartAgentResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartAgentResult.ProtoReflect.Descriptor instead.
 func (*StartAgentResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{82}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *StartAgentResult) GetWindow() string {
@@ -7957,7 +8294,7 @@ type BuildLog struct {
 
 func (x *BuildLog) Reset() {
 	*x = BuildLog{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[83]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7969,7 +8306,7 @@ func (x *BuildLog) String() string {
 func (*BuildLog) ProtoMessage() {}
 
 func (x *BuildLog) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[83]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7982,7 +8319,7 @@ func (x *BuildLog) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BuildLog.ProtoReflect.Descriptor instead.
 func (*BuildLog) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{83}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *BuildLog) GetCommandId() string {
@@ -8034,7 +8371,7 @@ type AgentProc struct {
 
 func (x *AgentProc) Reset() {
 	*x = AgentProc{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[84]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8046,7 +8383,7 @@ func (x *AgentProc) String() string {
 func (*AgentProc) ProtoMessage() {}
 
 func (x *AgentProc) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[84]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8059,7 +8396,7 @@ func (x *AgentProc) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentProc.ProtoReflect.Descriptor instead.
 func (*AgentProc) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{84}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *AgentProc) GetAgent() string {
@@ -8122,7 +8459,7 @@ type ProcSample struct {
 
 func (x *ProcSample) Reset() {
 	*x = ProcSample{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[85]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8134,7 +8471,7 @@ func (x *ProcSample) String() string {
 func (*ProcSample) ProtoMessage() {}
 
 func (x *ProcSample) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[85]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8147,7 +8484,7 @@ func (x *ProcSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcSample.ProtoReflect.Descriptor instead.
 func (*ProcSample) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{85}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{87}
 }
 
 func (x *ProcSample) GetComm() string {
@@ -8186,7 +8523,7 @@ type GuestSignals struct {
 
 func (x *GuestSignals) Reset() {
 	*x = GuestSignals{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[86]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8198,7 +8535,7 @@ func (x *GuestSignals) String() string {
 func (*GuestSignals) ProtoMessage() {}
 
 func (x *GuestSignals) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[86]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8211,7 +8548,7 @@ func (x *GuestSignals) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestSignals.ProtoReflect.Descriptor instead.
 func (*GuestSignals) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{86}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *GuestSignals) GetSshSessions() uint32 {
@@ -8353,7 +8690,7 @@ type GuestSample struct {
 
 func (x *GuestSample) Reset() {
 	*x = GuestSample{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8365,7 +8702,7 @@ func (x *GuestSample) String() string {
 func (*GuestSample) ProtoMessage() {}
 
 func (x *GuestSample) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8378,7 +8715,7 @@ func (x *GuestSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestSample.ProtoReflect.Descriptor instead.
 func (*GuestSample) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{87}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *GuestSample) GetGuestId() string {
@@ -8575,7 +8912,7 @@ type HostSample struct {
 
 func (x *HostSample) Reset() {
 	*x = HostSample{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8587,7 +8924,7 @@ func (x *HostSample) String() string {
 func (*HostSample) ProtoMessage() {}
 
 func (x *HostSample) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8600,7 +8937,7 @@ func (x *HostSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostSample.ProtoReflect.Descriptor instead.
 func (*HostSample) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{88}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *HostSample) GetMemFree() uint64 {
@@ -8642,7 +8979,7 @@ type Samples struct {
 
 func (x *Samples) Reset() {
 	*x = Samples{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8654,7 +8991,7 @@ func (x *Samples) String() string {
 func (*Samples) ProtoMessage() {}
 
 func (x *Samples) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8667,7 +9004,7 @@ func (x *Samples) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Samples.ProtoReflect.Descriptor instead.
 func (*Samples) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{89}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{91}
 }
 
 func (x *Samples) GetTs() int64 {
@@ -8702,7 +9039,7 @@ type GuestStateChanged struct {
 
 func (x *GuestStateChanged) Reset() {
 	*x = GuestStateChanged{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8714,7 +9051,7 @@ func (x *GuestStateChanged) String() string {
 func (*GuestStateChanged) ProtoMessage() {}
 
 func (x *GuestStateChanged) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8727,7 +9064,7 @@ func (x *GuestStateChanged) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestStateChanged.ProtoReflect.Descriptor instead.
 func (*GuestStateChanged) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{90}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *GuestStateChanged) GetGuestId() string {
@@ -8774,7 +9111,7 @@ type AgentEvent struct {
 
 func (x *AgentEvent) Reset() {
 	*x = AgentEvent{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8786,7 +9123,7 @@ func (x *AgentEvent) String() string {
 func (*AgentEvent) ProtoMessage() {}
 
 func (x *AgentEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8799,7 +9136,7 @@ func (x *AgentEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentEvent.ProtoReflect.Descriptor instead.
 func (*AgentEvent) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{91}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{93}
 }
 
 func (x *AgentEvent) GetGuestId() string {
@@ -8897,7 +9234,7 @@ type AgentQuestion struct {
 
 func (x *AgentQuestion) Reset() {
 	*x = AgentQuestion{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8909,7 +9246,7 @@ func (x *AgentQuestion) String() string {
 func (*AgentQuestion) ProtoMessage() {}
 
 func (x *AgentQuestion) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8922,7 +9259,7 @@ func (x *AgentQuestion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentQuestion.ProtoReflect.Descriptor instead.
 func (*AgentQuestion) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{92}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *AgentQuestion) GetGuestId() string {
@@ -9056,7 +9393,7 @@ type GuestResting struct {
 
 func (x *GuestResting) Reset() {
 	*x = GuestResting{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9068,7 +9405,7 @@ func (x *GuestResting) String() string {
 func (*GuestResting) ProtoMessage() {}
 
 func (x *GuestResting) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9081,7 +9418,7 @@ func (x *GuestResting) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestResting.ProtoReflect.Descriptor instead.
 func (*GuestResting) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{93}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *GuestResting) GetGuestId() string {
@@ -9127,13 +9464,18 @@ type SnapshotDone struct {
 	Bytes         uint64                 `protobuf:"varint,4,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	Sha256        string                 `protobuf:"bytes,5,opt,name=sha256,proto3" json:"sha256,omitempty"`
 	BaseVersion   string                 `protobuf:"bytes,6,opt,name=base_version,json=baseVersion,proto3" json:"base_version,omitempty"`
+	Format        string                 `protobuf:"bytes,7,opt,name=format,proto3" json:"format,omitempty"`
+	UploadedBytes uint64                 `protobuf:"varint,8,opt,name=uploaded_bytes,json=uploadedBytes,proto3" json:"uploaded_bytes,omitempty"`
+	LogicalBytes  uint64                 `protobuf:"varint,9,opt,name=logical_bytes,json=logicalBytes,proto3" json:"logical_bytes,omitempty"`
+	Unchanged     bool                   `protobuf:"varint,10,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
+	Packs         []*SnapshotPackInfo    `protobuf:"bytes,11,rep,name=packs,proto3" json:"packs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotDone) Reset() {
 	*x = SnapshotDone{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9145,7 +9487,7 @@ func (x *SnapshotDone) String() string {
 func (*SnapshotDone) ProtoMessage() {}
 
 func (x *SnapshotDone) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9158,7 +9500,7 @@ func (x *SnapshotDone) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotDone.ProtoReflect.Descriptor instead.
 func (*SnapshotDone) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{94}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *SnapshotDone) GetGuestId() string {
@@ -9203,6 +9545,41 @@ func (x *SnapshotDone) GetBaseVersion() string {
 	return ""
 }
 
+func (x *SnapshotDone) GetFormat() string {
+	if x != nil {
+		return x.Format
+	}
+	return ""
+}
+
+func (x *SnapshotDone) GetUploadedBytes() uint64 {
+	if x != nil {
+		return x.UploadedBytes
+	}
+	return 0
+}
+
+func (x *SnapshotDone) GetLogicalBytes() uint64 {
+	if x != nil {
+		return x.LogicalBytes
+	}
+	return 0
+}
+
+func (x *SnapshotDone) GetUnchanged() bool {
+	if x != nil {
+		return x.Unchanged
+	}
+	return false
+}
+
+func (x *SnapshotDone) GetPacks() []*SnapshotPackInfo {
+	if x != nil {
+		return x.Packs
+	}
+	return nil
+}
+
 // HostWarning is a host or guest health condition for the operator. A
 // guest's carries guest_id; an `oom` one also carries the killed process
 // (only [A-Za-z0-9._-], at most 15 bytes, empty when unknown), the kills
@@ -9223,7 +9600,7 @@ type HostWarning struct {
 
 func (x *HostWarning) Reset() {
 	*x = HostWarning{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[95]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9235,7 +9612,7 @@ func (x *HostWarning) String() string {
 func (*HostWarning) ProtoMessage() {}
 
 func (x *HostWarning) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[95]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9248,7 +9625,7 @@ func (x *HostWarning) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostWarning.ProtoReflect.Descriptor instead.
 func (*HostWarning) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{95}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{97}
 }
 
 func (x *HostWarning) GetKind() string {
@@ -9307,7 +9684,7 @@ type ConnectorAuthFailed struct {
 
 func (x *ConnectorAuthFailed) Reset() {
 	*x = ConnectorAuthFailed{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[96]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9319,7 +9696,7 @@ func (x *ConnectorAuthFailed) String() string {
 func (*ConnectorAuthFailed) ProtoMessage() {}
 
 func (x *ConnectorAuthFailed) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[96]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9332,7 +9709,7 @@ func (x *ConnectorAuthFailed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectorAuthFailed.ProtoReflect.Descriptor instead.
 func (*ConnectorAuthFailed) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{96}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *ConnectorAuthFailed) GetGuestId() string {
@@ -9374,7 +9751,7 @@ type OperatorLogin struct {
 
 func (x *OperatorLogin) Reset() {
 	*x = OperatorLogin{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[97]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9386,7 +9763,7 @@ func (x *OperatorLogin) String() string {
 func (*OperatorLogin) ProtoMessage() {}
 
 func (x *OperatorLogin) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[97]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9399,7 +9776,7 @@ func (x *OperatorLogin) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperatorLogin.ProtoReflect.Descriptor instead.
 func (*OperatorLogin) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{97}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *OperatorLogin) GetPamType() string {
@@ -9450,7 +9827,7 @@ type TriggerRunResult struct {
 
 func (x *TriggerRunResult) Reset() {
 	*x = TriggerRunResult{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[98]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9462,7 +9839,7 @@ func (x *TriggerRunResult) String() string {
 func (*TriggerRunResult) ProtoMessage() {}
 
 func (x *TriggerRunResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[98]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9475,7 +9852,7 @@ func (x *TriggerRunResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerRunResult.ProtoReflect.Descriptor instead.
 func (*TriggerRunResult) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{98}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *TriggerRunResult) GetState() string {
@@ -9529,7 +9906,7 @@ type TriggerRunEvent struct {
 
 func (x *TriggerRunEvent) Reset() {
 	*x = TriggerRunEvent{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[99]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9541,7 +9918,7 @@ func (x *TriggerRunEvent) String() string {
 func (*TriggerRunEvent) ProtoMessage() {}
 
 func (x *TriggerRunEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[99]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9554,7 +9931,7 @@ func (x *TriggerRunEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerRunEvent.ProtoReflect.Descriptor instead.
 func (*TriggerRunEvent) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{99}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *TriggerRunEvent) GetGuestId() string {
@@ -9679,6 +10056,7 @@ type Event struct {
 	//	*Event_ConnectorAuthFailed
 	//	*Event_GuestLayer
 	//	*Event_GuestAgentPacks
+	//	*Event_LocalSession
 	Ev            isEvent_Ev `protobuf_oneof:"ev"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -9686,7 +10064,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[100]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9698,7 +10076,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[100]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9711,7 +10089,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{100}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *Event) GetEventId() string {
@@ -9834,6 +10212,15 @@ func (x *Event) GetGuestAgentPacks() *GuestAgentPacks {
 	return nil
 }
 
+func (x *Event) GetLocalSession() *LocalSession {
+	if x != nil {
+		if x, ok := x.Ev.(*Event_LocalSession); ok {
+			return x.LocalSession
+		}
+	}
+	return nil
+}
+
 type isEvent_Ev interface {
 	isEvent_Ev()
 }
@@ -9882,6 +10269,10 @@ type Event_GuestAgentPacks struct {
 	GuestAgentPacks *GuestAgentPacks `protobuf:"bytes,20,opt,name=guest_agent_packs,json=guestAgentPacks,proto3,oneof"` // DECISIONS I-2777
 }
 
+type Event_LocalSession struct {
+	LocalSession *LocalSession `protobuf:"bytes,21,opt,name=local_session,json=localSession,proto3,oneof"` // DECISIONS I-3041
+}
+
 func (*Event_GuestStateChanged) isEvent_Ev() {}
 
 func (*Event_AgentEvent) isEvent_Ev() {}
@@ -9904,6 +10295,79 @@ func (*Event_GuestLayer) isEvent_Ev() {}
 
 func (*Event_GuestAgentPacks) isEvent_Ev() {}
 
+func (*Event_LocalSession) isEvent_Ev() {}
+
+// LocalSession reports a direct LAN/VPN SSH relay open or close on an owned
+// host so idle rest tracking and dashboard status stay accurate (DECISIONS
+// I-3041). The api verifies that project_id is placed on the reporting host.
+type LocalSession struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProjectId     string                 `protobuf:"bytes,1,opt,name=project_id,json=projectId,proto3" json:"project_id,omitempty"`
+	CertSerial    uint64                 `protobuf:"varint,2,opt,name=cert_serial,json=certSerial,proto3" json:"cert_serial,omitempty"`
+	SessionId     string                 `protobuf:"bytes,3,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Opened        bool                   `protobuf:"varint,4,opt,name=opened,proto3" json:"opened,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LocalSession) Reset() {
+	*x = LocalSession{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[103]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LocalSession) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LocalSession) ProtoMessage() {}
+
+func (x *LocalSession) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[103]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LocalSession.ProtoReflect.Descriptor instead.
+func (*LocalSession) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{103}
+}
+
+func (x *LocalSession) GetProjectId() string {
+	if x != nil {
+		return x.ProjectId
+	}
+	return ""
+}
+
+func (x *LocalSession) GetCertSerial() uint64 {
+	if x != nil {
+		return x.CertSerial
+	}
+	return 0
+}
+
+func (x *LocalSession) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *LocalSession) GetOpened() bool {
+	if x != nil {
+		return x.Opened
+	}
+	return false
+}
+
 // GetParkPublicKeyRequest fetches the RSA public key used by fleet hosts to
 // wrap guest park and freeze memory image keys offline (DECISIONS I-2592).
 type GetParkPublicKeyRequest struct {
@@ -9914,7 +10378,7 @@ type GetParkPublicKeyRequest struct {
 
 func (x *GetParkPublicKeyRequest) Reset() {
 	*x = GetParkPublicKeyRequest{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[101]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9926,7 +10390,7 @@ func (x *GetParkPublicKeyRequest) String() string {
 func (*GetParkPublicKeyRequest) ProtoMessage() {}
 
 func (x *GetParkPublicKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[101]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9939,7 +10403,7 @@ func (x *GetParkPublicKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetParkPublicKeyRequest.ProtoReflect.Descriptor instead.
 func (*GetParkPublicKeyRequest) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{101}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{104}
 }
 
 // GetParkPublicKeyResponse returns the PKIX SPKI DER-encoded RSA public key
@@ -9956,7 +10420,7 @@ type GetParkPublicKeyResponse struct {
 
 func (x *GetParkPublicKeyResponse) Reset() {
 	*x = GetParkPublicKeyResponse{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[102]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9968,7 +10432,7 @@ func (x *GetParkPublicKeyResponse) String() string {
 func (*GetParkPublicKeyResponse) ProtoMessage() {}
 
 func (x *GetParkPublicKeyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[102]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9981,7 +10445,7 @@ func (x *GetParkPublicKeyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetParkPublicKeyResponse.ProtoReflect.Descriptor instead.
 func (*GetParkPublicKeyResponse) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{102}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *GetParkPublicKeyResponse) GetPublicKeyDer() []byte {
@@ -10012,7 +10476,7 @@ type UnwrapParkKeyRequest struct {
 
 func (x *UnwrapParkKeyRequest) Reset() {
 	*x = UnwrapParkKeyRequest{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[103]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10024,7 +10488,7 @@ func (x *UnwrapParkKeyRequest) String() string {
 func (*UnwrapParkKeyRequest) ProtoMessage() {}
 
 func (x *UnwrapParkKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[103]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10037,7 +10501,7 @@ func (x *UnwrapParkKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnwrapParkKeyRequest.ProtoReflect.Descriptor instead.
 func (*UnwrapParkKeyRequest) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{103}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{106}
 }
 
 func (x *UnwrapParkKeyRequest) GetWrappedKey() []byte {
@@ -10079,7 +10543,7 @@ type UnwrapParkKeyResponse struct {
 
 func (x *UnwrapParkKeyResponse) Reset() {
 	*x = UnwrapParkKeyResponse{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[104]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10091,7 +10555,7 @@ func (x *UnwrapParkKeyResponse) String() string {
 func (*UnwrapParkKeyResponse) ProtoMessage() {}
 
 func (x *UnwrapParkKeyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[104]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10104,7 +10568,7 @@ func (x *UnwrapParkKeyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnwrapParkKeyResponse.ProtoReflect.Descriptor instead.
 func (*UnwrapParkKeyResponse) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{104}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *UnwrapParkKeyResponse) GetKey() []byte {
@@ -10136,7 +10600,7 @@ type PresignSnapshotRequest struct {
 
 func (x *PresignSnapshotRequest) Reset() {
 	*x = PresignSnapshotRequest{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[105]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10148,7 +10612,7 @@ func (x *PresignSnapshotRequest) String() string {
 func (*PresignSnapshotRequest) ProtoMessage() {}
 
 func (x *PresignSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[105]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10161,7 +10625,7 @@ func (x *PresignSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresignSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*PresignSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{105}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *PresignSnapshotRequest) GetOp() PresignSnapshotRequest_Op {
@@ -10231,7 +10695,7 @@ type CompletedPart struct {
 
 func (x *CompletedPart) Reset() {
 	*x = CompletedPart{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[106]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10243,7 +10707,7 @@ func (x *CompletedPart) String() string {
 func (*CompletedPart) ProtoMessage() {}
 
 func (x *CompletedPart) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[106]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10256,7 +10720,7 @@ func (x *CompletedPart) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompletedPart.ProtoReflect.Descriptor instead.
 func (*CompletedPart) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{106}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *CompletedPart) GetPartNumber() int32 {
@@ -10284,7 +10748,7 @@ type PresignPartURL struct {
 
 func (x *PresignPartURL) Reset() {
 	*x = PresignPartURL{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[107]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10296,7 +10760,7 @@ func (x *PresignPartURL) String() string {
 func (*PresignPartURL) ProtoMessage() {}
 
 func (x *PresignPartURL) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[107]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10309,7 +10773,7 @@ func (x *PresignPartURL) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresignPartURL.ProtoReflect.Descriptor instead.
 func (*PresignPartURL) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{107}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *PresignPartURL) GetPartNumber() int32 {
@@ -10348,7 +10812,7 @@ type PresignSnapshotResponse struct {
 
 func (x *PresignSnapshotResponse) Reset() {
 	*x = PresignSnapshotResponse{}
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[108]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10360,7 +10824,7 @@ func (x *PresignSnapshotResponse) String() string {
 func (*PresignSnapshotResponse) ProtoMessage() {}
 
 func (x *PresignSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[108]
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10373,7 +10837,7 @@ func (x *PresignSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PresignSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*PresignSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{108}
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *PresignSnapshotResponse) GetUploadId() string {
@@ -10535,7 +10999,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x0fattempt_version\x18\x04 \x01(\tR\x0eattemptVersion\x12\x16\n" +
 	"\x06result\x18\x05 \x01(\tR\x06result\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x1a\n" +
-	"\bfeatures\x18\a \x03(\tR\bfeatures\"\x9c\a\n" +
+	"\bfeatures\x18\a \x03(\tR\bfeatures\"\xea\a\n" +
 	"\x05Hello\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x124\n" +
 	"\x06guests\x18\x02 \x03(\v2\x1c.repose.hostd.v1.GuestStatusR\x06guests\x12$\n" +
@@ -10573,12 +11037,15 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\bprovider\x18\x12 \x01(\tR\bprovider\x12\x16\n" +
 	"\x06region\x18\x13 \x01(\tR\x06region\x12\x10\n" +
 	"\x03sku\x18\x14 \x01(\tR\x03sku\x12\x1b\n" +
-	"\tcpu_model\x18\x15 \x01(\tR\bcpuModel\"f\n" +
+	"\tcpu_model\x18\x15 \x01(\tR\bcpuModel\x12\x1f\n" +
+	"\vlocal_addrs\x18% \x03(\tR\n" +
+	"localAddrs\x12+\n" +
+	"\x12local_edge_ssh_pub\x18& \x01(\tR\x0flocalEdgeSshPub\"f\n" +
 	"\fUpdateReport\x12\x18\n" +
 	"\aoutcome\x18\x01 \x01(\tR\aoutcome\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x12\n" +
 	"\x04from\x18\x03 \x01(\tR\x04from\x12\x0e\n" +
-	"\x02at\x18\x04 \x01(\x03R\x02at\"\xa5\x05\n" +
+	"\x02at\x18\x04 \x01(\x03R\x02at\"\xc6\x05\n" +
 	"\tHeartbeat\x12$\n" +
 	"\x0efree_mem_bytes\x18\x01 \x01(\x04R\ffreeMemBytes\x12&\n" +
 	"\x0fpool_free_bytes\x18\x02 \x01(\x04R\rpoolFreeBytes\x12\x14\n" +
@@ -10604,7 +11071,9 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\vvoice_model\x18# \x01(\tR\n" +
 	"voiceModel\x12\x1f\n" +
 	"\vvoice_ready\x18$ \x01(\bR\n" +
-	"voiceReady\"2\n" +
+	"voiceReady\x12\x1f\n" +
+	"\vlocal_addrs\x18% \x03(\tR\n" +
+	"localAddrs\"2\n" +
 	"\x06Secret\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"9\n" +
@@ -10745,12 +11214,14 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x06\n" +
-	"\x04_gpu\"\x96\x01\n" +
+	"\x04_gpu\"\xe6\x01\n" +
 	"\tStopGuest\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12%\n" +
 	"\x0esnapshot_first\x18\x02 \x01(\bR\rsnapshotFirst\x12\x1b\n" +
 	"\ttimeout_s\x18\x03 \x01(\rR\btimeoutS\x12*\n" +
-	"\x11discard_rest_save\x18\x04 \x01(\bR\x0fdiscardRestSave\"J\n" +
+	"\x11discard_rest_save\x18\x04 \x01(\bR\x0fdiscardRestSave\x12$\n" +
+	"\x0eprev_blob_path\x18\x05 \x01(\tR\fprevBlobPath\x12(\n" +
+	"\x10use_remote_store\x18\x06 \x01(\bR\x0euseRemoteStore\"J\n" +
 	"\fDestroyGuest\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1f\n" +
 	"\vkeep_volume\x18\x02 \x01(\bR\n" +
@@ -10788,10 +11259,12 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12%\n" +
 	"\x0esystem_closure\x18\x02 \x01(\tR\rsystemClosure\x12!\n" +
 	"\fforce_reboot\x18\x03 \x01(\bR\vforceReboot\x12-\n" +
-	"\x04menu\x18\x04 \x01(\v2\x19.repose.hostd.v1.MenuSpecR\x04menu\"=\n" +
+	"\x04menu\x18\x04 \x01(\v2\x19.repose.hostd.v1.MenuSpecR\x04menu\"\x8d\x01\n" +
 	"\bSnapshot\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x8b\a\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12$\n" +
+	"\x0eprev_blob_path\x18\x03 \x01(\tR\fprevBlobPath\x12(\n" +
+	"\x10use_remote_store\x18\x04 \x01(\bR\x0euseRemoteStore\"\xb5\a\n" +
 	"\aRestore\x12\x1d\n" +
 	"\n" +
 	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x19\n" +
@@ -10824,7 +11297,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"connectors\x18\x16 \x03(\v2\".repose.hostd.v1.ConnectorDeliveryR\n" +
 	"connectors\x12\x10\n" +
-	"\x03gpu\x18\x17 \x01(\bR\x03gpu\x1a6\n" +
+	"\x03gpu\x18\x17 \x01(\bR\x03gpu\x12(\n" +
+	"\x10use_remote_store\x18\x18 \x01(\bR\x0euseRemoteStore\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"}\n" +
@@ -10908,7 +11382,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\vpayload_run\x18\x05 \x01(\tR\n" +
 	"payloadRun\x12\x17\n" +
 	"\adry_run\x18\x06 \x01(\bR\x06dryRun\x12!\n" +
-	"\fpayload_path\x18\a \x01(\tR\vpayloadPath\"\xda\x12\n" +
+	"\fpayload_path\x18\a \x01(\tR\vpayloadPath\"\xa4\x13\n" +
 	"\aCommand\x12\x1d\n" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12A\n" +
@@ -10955,8 +11429,18 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x0eset_host_voice\x18/ \x01(\v2\x1d.repose.hostd.v1.SetHostVoiceH\x00R\fsetHostVoice\x12;\n" +
 	"\n" +
 	"voice_warm\x180 \x01(\v2\x1a.repose.hostd.v1.VoiceWarmH\x00R\tvoiceWarm\x12M\n" +
-	"\x10voice_transcribe\x181 \x01(\v2 .repose.hostd.v1.VoiceTranscribeH\x00R\x0fvoiceTranscribeB\x05\n" +
-	"\x03cmd\"I\n" +
+	"\x10voice_transcribe\x181 \x01(\v2 .repose.hostd.v1.VoiceTranscribeH\x00R\x0fvoiceTranscribe\x12H\n" +
+	"\x0fsync_local_edge\x182 \x01(\v2\x1e.repose.hostd.v1.SyncLocalEdgeH\x00R\rsyncLocalEdgeB\x05\n" +
+	"\x03cmd\"\x8a\x02\n" +
+	"\rSyncLocalEdge\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1e\n" +
+	"\vuser_ca_pub\x18\x02 \x01(\tR\tuserCaPub\x12\x1e\n" +
+	"\vhost_ca_pub\x18\x03 \x01(\tR\thostCaPub\x12\x1b\n" +
+	"\thost_cert\x18\x04 \x01(\tR\bhostCert\x12\x19\n" +
+	"\bowner_id\x18\x05 \x01(\tR\aownerId\x12!\n" +
+	"\fowner_handle\x18\x06 \x01(\tR\vownerHandle\x12'\n" +
+	"\x0frevoked_serials\x18\a \x03(\x03R\x0erevokedSerials\x12\x1b\n" +
+	"\tsynced_at\x18\b \x01(\x03R\bsyncedAt\"I\n" +
 	"\fPrefetchBase\x129\n" +
 	"\n" +
 	"base_image\x18\x01 \x01(\v2\x1a.repose.hostd.v1.BaseImageR\tbaseImage\"\x87\x02\n" +
@@ -11089,7 +11573,11 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"full_vcpus\x18\x03 \x01(\rR\tfullVcpus\x12 \n" +
 	"\ffull_mem_mib\x18\x04 \x01(\x04R\n" +
-	"fullMemMib\"\xdf\x01\n" +
+	"fullMemMib\"]\n" +
+	"\x10SnapshotPackInfo\x12\x1b\n" +
+	"\tblob_path\x18\x01 \x01(\tR\bblobPath\x12\x14\n" +
+	"\x05bytes\x18\x02 \x01(\x04R\x05bytes\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\"\xfc\x02\n" +
 	"\n" +
 	"StopResult\x12\x1f\n" +
 	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
@@ -11099,7 +11587,12 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x06sha256\x18\x04 \x01(\tR\x06sha256\x12!\n" +
 	"\fbase_version\x18\x05 \x01(\tR\vbaseVersion\x12%\n" +
 	"\x0esnapshot_error\x18\x06 \x01(\tR\rsnapshotError\x12\x1b\n" +
-	"\tpower_cut\x18\a \x01(\bR\bpowerCut\"\x80\x01\n" +
+	"\tpower_cut\x18\a \x01(\bR\bpowerCut\x12\x16\n" +
+	"\x06format\x18\b \x01(\tR\x06format\x12%\n" +
+	"\x0euploaded_bytes\x18\t \x01(\x04R\ruploadedBytes\x12#\n" +
+	"\rlogical_bytes\x18\n" +
+	" \x01(\x04R\flogicalBytes\x127\n" +
+	"\x05packs\x18\v \x03(\v2!.repose.hostd.v1.SnapshotPackInfoR\x05packs\"\x80\x01\n" +
 	"\vBuildResult\x12%\n" +
 	"\x0esystem_closure\x18\x01 \x01(\tR\rsystemClosure\x12#\n" +
 	"\rclosure_bytes\x18\x02 \x01(\x04R\fclosureBytes\x12%\n" +
@@ -11121,14 +11614,20 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x02vm\x18\t \x01(\v2\x17.repose.hostd.v1.VmSizeR\x02vm\x12&\n" +
 	"\fnames_failed\x18\n" +
 	" \x01(\bH\x00R\vnamesFailed\x88\x01\x01B\x0f\n" +
-	"\r_names_failed\"\x9f\x01\n" +
+	"\r_names_failed\"\xda\x02\n" +
 	"\x0eSnapshotResult\x12\x1f\n" +
 	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
 	"snapshotId\x12\x1b\n" +
 	"\tblob_path\x18\x02 \x01(\tR\bblobPath\x12\x14\n" +
 	"\x05bytes\x18\x03 \x01(\x04R\x05bytes\x12\x16\n" +
 	"\x06sha256\x18\x04 \x01(\tR\x06sha256\x12!\n" +
-	"\fbase_version\x18\x05 \x01(\tR\vbaseVersion\"N\n" +
+	"\fbase_version\x18\x05 \x01(\tR\vbaseVersion\x12\x16\n" +
+	"\x06format\x18\x06 \x01(\tR\x06format\x12%\n" +
+	"\x0euploaded_bytes\x18\a \x01(\x04R\ruploadedBytes\x12#\n" +
+	"\rlogical_bytes\x18\b \x01(\x04R\flogicalBytes\x12\x1c\n" +
+	"\tunchanged\x18\t \x01(\bR\tunchanged\x127\n" +
+	"\x05packs\x18\n" +
+	" \x03(\v2!.repose.hostd.v1.SnapshotPackInfoR\x05packs\"N\n" +
 	"\vPauseResult\x12\x16\n" +
 	"\x06paused\x18\x01 \x01(\bR\x06paused\x12\x17\n" +
 	"\awhy_not\x18\x02 \x01(\tR\x06whyNot\x12\x0e\n" +
@@ -11268,7 +11767,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\aresting\x18\x02 \x01(\bR\aresting\x12\x0e\n" +
 	"\x02at\x18\x03 \x01(\x03R\x02at\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12!\n" +
-	"\fresting_tier\x18\x05 \x01(\tR\vrestingTier\"\xb8\x01\n" +
+	"\fresting_tier\x18\x05 \x01(\tR\vrestingTier\"\xf3\x02\n" +
 	"\fSnapshotDone\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1f\n" +
 	"\vsnapshot_id\x18\x02 \x01(\tR\n" +
@@ -11276,7 +11775,13 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\tblob_path\x18\x03 \x01(\tR\bblobPath\x12\x14\n" +
 	"\x05bytes\x18\x04 \x01(\x04R\x05bytes\x12\x16\n" +
 	"\x06sha256\x18\x05 \x01(\tR\x06sha256\x12!\n" +
-	"\fbase_version\x18\x06 \x01(\tR\vbaseVersion\"\xa9\x01\n" +
+	"\fbase_version\x18\x06 \x01(\tR\vbaseVersion\x12\x16\n" +
+	"\x06format\x18\a \x01(\tR\x06format\x12%\n" +
+	"\x0euploaded_bytes\x18\b \x01(\x04R\ruploadedBytes\x12#\n" +
+	"\rlogical_bytes\x18\t \x01(\x04R\flogicalBytes\x12\x1c\n" +
+	"\tunchanged\x18\n" +
+	" \x01(\bR\tunchanged\x127\n" +
+	"\x05packs\x18\v \x03(\v2!.repose.hostd.v1.SnapshotPackInfoR\x05packs\"\xa9\x01\n" +
 	"\vHostWarning\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x16\n" +
 	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x19\n" +
@@ -11316,7 +11821,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"dedupe_key\x18\f \x01(\tR\tdedupeKey\x12#\n" +
 	"\rpayload_bytes\x18\r \x01(\x04R\fpayloadBytes\x12\x16\n" +
 	"\x06source\x18\x0f \x01(\tR\x06source\x12!\n" +
-	"\fduplicate_of\x18\x10 \x01(\tR\vduplicateOfJ\x04\b\x0e\x10\x0f\"\xe0\x06\n" +
+	"\fduplicate_of\x18\x10 \x01(\tR\vduplicateOfJ\x04\b\x0e\x10\x0f\"\xa6\a\n" +
 	"\x05Event\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x0e\n" +
 	"\x02ts\x18\x02 \x01(\x03R\x02ts\x12T\n" +
@@ -11334,8 +11839,17 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x15connector_auth_failed\x18\x12 \x01(\v2$.repose.hostd.v1.ConnectorAuthFailedH\x00R\x13connectorAuthFailed\x12>\n" +
 	"\vguest_layer\x18\x13 \x01(\v2\x1b.repose.hostd.v1.GuestLayerH\x00R\n" +
 	"guestLayer\x12N\n" +
-	"\x11guest_agent_packs\x18\x14 \x01(\v2 .repose.hostd.v1.GuestAgentPacksH\x00R\x0fguestAgentPacksB\x04\n" +
-	"\x02ev\"\x19\n" +
+	"\x11guest_agent_packs\x18\x14 \x01(\v2 .repose.hostd.v1.GuestAgentPacksH\x00R\x0fguestAgentPacks\x12D\n" +
+	"\rlocal_session\x18\x15 \x01(\v2\x1d.repose.hostd.v1.LocalSessionH\x00R\flocalSessionB\x04\n" +
+	"\x02ev\"\x85\x01\n" +
+	"\fLocalSession\x12\x1d\n" +
+	"\n" +
+	"project_id\x18\x01 \x01(\tR\tprojectId\x12\x1f\n" +
+	"\vcert_serial\x18\x02 \x01(\x04R\n" +
+	"certSerial\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x03 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06opened\x18\x04 \x01(\bR\x06opened\"\x19\n" +
 	"\x17GetParkPublicKeyRequest\"W\n" +
 	"\x18GetParkPublicKeyResponse\x12$\n" +
 	"\x0epublic_key_der\x18\x01 \x01(\fR\fpublicKeyDer\x12\x15\n" +
@@ -11410,7 +11924,7 @@ func file_repose_hostd_v1_hostd_proto_rawDescGZIP() []byte {
 }
 
 var file_repose_hostd_v1_hostd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_repose_hostd_v1_hostd_proto_msgTypes = make([]protoimpl.MessageInfo, 116)
+var file_repose_hostd_v1_hostd_proto_msgTypes = make([]protoimpl.MessageInfo, 119)
 var file_repose_hostd_v1_hostd_proto_goTypes = []any{
 	(PresignSnapshotRequest_Op)(0),   // 0: repose.hostd.v1.PresignSnapshotRequest.Op
 	(*HostInfo)(nil),                 // 1: repose.hostd.v1.HostInfo
@@ -11463,72 +11977,75 @@ var file_repose_hostd_v1_hostd_proto_goTypes = []any{
 	(*WriteTriggerPrompt)(nil),       // 48: repose.hostd.v1.WriteTriggerPrompt
 	(*RunTrigger)(nil),               // 49: repose.hostd.v1.RunTrigger
 	(*Command)(nil),                  // 50: repose.hostd.v1.Command
-	(*PrefetchBase)(nil),             // 51: repose.hostd.v1.PrefetchBase
-	(*SetLayer)(nil),                 // 52: repose.hostd.v1.SetLayer
-	(*LayerRelease)(nil),             // 53: repose.hostd.v1.LayerRelease
-	(*SetWorkspaceBinary)(nil),       // 54: repose.hostd.v1.SetWorkspaceBinary
-	(*RestartHost)(nil),              // 55: repose.hostd.v1.RestartHost
-	(*SetUpdateHold)(nil),            // 56: repose.hostd.v1.SetUpdateHold
-	(*SetHostFreeze)(nil),            // 57: repose.hostd.v1.SetHostFreeze
-	(*SetHostVoice)(nil),             // 58: repose.hostd.v1.SetHostVoice
-	(*VoiceWarm)(nil),                // 59: repose.hostd.v1.VoiceWarm
-	(*VoiceTranscribe)(nil),          // 60: repose.hostd.v1.VoiceTranscribe
-	(*SetAgentPacks)(nil),            // 61: repose.hostd.v1.SetAgentPacks
-	(*AgentPackWish)(nil),            // 62: repose.hostd.v1.AgentPackWish
-	(*AgentPackRelease)(nil),         // 63: repose.hostd.v1.AgentPackRelease
-	(*DeleteSnapshot)(nil),           // 64: repose.hostd.v1.DeleteSnapshot
-	(*Error)(nil),                    // 65: repose.hostd.v1.Error
-	(*Result)(nil),                   // 66: repose.hostd.v1.Result
-	(*VoiceWarmResult)(nil),          // 67: repose.hostd.v1.VoiceWarmResult
-	(*VoiceTranscribeResult)(nil),    // 68: repose.hostd.v1.VoiceTranscribeResult
-	(*RestartResult)(nil),            // 69: repose.hostd.v1.RestartResult
-	(*BootTimings)(nil),              // 70: repose.hostd.v1.BootTimings
-	(*CreateResult)(nil),             // 71: repose.hostd.v1.CreateResult
-	(*VmSize)(nil),                   // 72: repose.hostd.v1.VmSize
-	(*StopResult)(nil),               // 73: repose.hostd.v1.StopResult
-	(*BuildResult)(nil),              // 74: repose.hostd.v1.BuildResult
-	(*ApplyResult)(nil),              // 75: repose.hostd.v1.ApplyResult
-	(*StartResult)(nil),              // 76: repose.hostd.v1.StartResult
-	(*SnapshotResult)(nil),           // 77: repose.hostd.v1.SnapshotResult
-	(*PauseResult)(nil),              // 78: repose.hostd.v1.PauseResult
-	(*WakeResult)(nil),               // 79: repose.hostd.v1.WakeResult
-	(*FreezeResult)(nil),             // 80: repose.hostd.v1.FreezeResult
-	(*ExecResult)(nil),               // 81: repose.hostd.v1.ExecResult
-	(*SayResult)(nil),                // 82: repose.hostd.v1.SayResult
-	(*StartAgentResult)(nil),         // 83: repose.hostd.v1.StartAgentResult
-	(*BuildLog)(nil),                 // 84: repose.hostd.v1.BuildLog
-	(*AgentProc)(nil),                // 85: repose.hostd.v1.AgentProc
-	(*ProcSample)(nil),               // 86: repose.hostd.v1.ProcSample
-	(*GuestSignals)(nil),             // 87: repose.hostd.v1.GuestSignals
-	(*GuestSample)(nil),              // 88: repose.hostd.v1.GuestSample
-	(*HostSample)(nil),               // 89: repose.hostd.v1.HostSample
-	(*Samples)(nil),                  // 90: repose.hostd.v1.Samples
-	(*GuestStateChanged)(nil),        // 91: repose.hostd.v1.GuestStateChanged
-	(*AgentEvent)(nil),               // 92: repose.hostd.v1.AgentEvent
-	(*AgentQuestion)(nil),            // 93: repose.hostd.v1.AgentQuestion
-	(*GuestResting)(nil),             // 94: repose.hostd.v1.GuestResting
-	(*SnapshotDone)(nil),             // 95: repose.hostd.v1.SnapshotDone
-	(*HostWarning)(nil),              // 96: repose.hostd.v1.HostWarning
-	(*ConnectorAuthFailed)(nil),      // 97: repose.hostd.v1.ConnectorAuthFailed
-	(*OperatorLogin)(nil),            // 98: repose.hostd.v1.OperatorLogin
-	(*TriggerRunResult)(nil),         // 99: repose.hostd.v1.TriggerRunResult
-	(*TriggerRunEvent)(nil),          // 100: repose.hostd.v1.TriggerRunEvent
-	(*Event)(nil),                    // 101: repose.hostd.v1.Event
-	(*GetParkPublicKeyRequest)(nil),  // 102: repose.hostd.v1.GetParkPublicKeyRequest
-	(*GetParkPublicKeyResponse)(nil), // 103: repose.hostd.v1.GetParkPublicKeyResponse
-	(*UnwrapParkKeyRequest)(nil),     // 104: repose.hostd.v1.UnwrapParkKeyRequest
-	(*UnwrapParkKeyResponse)(nil),    // 105: repose.hostd.v1.UnwrapParkKeyResponse
-	(*PresignSnapshotRequest)(nil),   // 106: repose.hostd.v1.PresignSnapshotRequest
-	(*CompletedPart)(nil),            // 107: repose.hostd.v1.CompletedPart
-	(*PresignPartURL)(nil),           // 108: repose.hostd.v1.PresignPartURL
-	(*PresignSnapshotResponse)(nil),  // 109: repose.hostd.v1.PresignSnapshotResponse
-	nil,                              // 110: repose.hostd.v1.MenuItem.OptionsEntry
-	nil,                              // 111: repose.hostd.v1.CreateGuest.EnvEntry
-	nil,                              // 112: repose.hostd.v1.StartGuest.EnvEntry
-	nil,                              // 113: repose.hostd.v1.Restore.EnvEntry
-	nil,                              // 114: repose.hostd.v1.SetLayer.GuestsEntry
-	nil,                              // 115: repose.hostd.v1.AgentPackWish.GuestsEntry
-	nil,                              // 116: repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
+	(*SyncLocalEdge)(nil),            // 51: repose.hostd.v1.SyncLocalEdge
+	(*PrefetchBase)(nil),             // 52: repose.hostd.v1.PrefetchBase
+	(*SetLayer)(nil),                 // 53: repose.hostd.v1.SetLayer
+	(*LayerRelease)(nil),             // 54: repose.hostd.v1.LayerRelease
+	(*SetWorkspaceBinary)(nil),       // 55: repose.hostd.v1.SetWorkspaceBinary
+	(*RestartHost)(nil),              // 56: repose.hostd.v1.RestartHost
+	(*SetUpdateHold)(nil),            // 57: repose.hostd.v1.SetUpdateHold
+	(*SetHostFreeze)(nil),            // 58: repose.hostd.v1.SetHostFreeze
+	(*SetHostVoice)(nil),             // 59: repose.hostd.v1.SetHostVoice
+	(*VoiceWarm)(nil),                // 60: repose.hostd.v1.VoiceWarm
+	(*VoiceTranscribe)(nil),          // 61: repose.hostd.v1.VoiceTranscribe
+	(*SetAgentPacks)(nil),            // 62: repose.hostd.v1.SetAgentPacks
+	(*AgentPackWish)(nil),            // 63: repose.hostd.v1.AgentPackWish
+	(*AgentPackRelease)(nil),         // 64: repose.hostd.v1.AgentPackRelease
+	(*DeleteSnapshot)(nil),           // 65: repose.hostd.v1.DeleteSnapshot
+	(*Error)(nil),                    // 66: repose.hostd.v1.Error
+	(*Result)(nil),                   // 67: repose.hostd.v1.Result
+	(*VoiceWarmResult)(nil),          // 68: repose.hostd.v1.VoiceWarmResult
+	(*VoiceTranscribeResult)(nil),    // 69: repose.hostd.v1.VoiceTranscribeResult
+	(*RestartResult)(nil),            // 70: repose.hostd.v1.RestartResult
+	(*BootTimings)(nil),              // 71: repose.hostd.v1.BootTimings
+	(*CreateResult)(nil),             // 72: repose.hostd.v1.CreateResult
+	(*VmSize)(nil),                   // 73: repose.hostd.v1.VmSize
+	(*SnapshotPackInfo)(nil),         // 74: repose.hostd.v1.SnapshotPackInfo
+	(*StopResult)(nil),               // 75: repose.hostd.v1.StopResult
+	(*BuildResult)(nil),              // 76: repose.hostd.v1.BuildResult
+	(*ApplyResult)(nil),              // 77: repose.hostd.v1.ApplyResult
+	(*StartResult)(nil),              // 78: repose.hostd.v1.StartResult
+	(*SnapshotResult)(nil),           // 79: repose.hostd.v1.SnapshotResult
+	(*PauseResult)(nil),              // 80: repose.hostd.v1.PauseResult
+	(*WakeResult)(nil),               // 81: repose.hostd.v1.WakeResult
+	(*FreezeResult)(nil),             // 82: repose.hostd.v1.FreezeResult
+	(*ExecResult)(nil),               // 83: repose.hostd.v1.ExecResult
+	(*SayResult)(nil),                // 84: repose.hostd.v1.SayResult
+	(*StartAgentResult)(nil),         // 85: repose.hostd.v1.StartAgentResult
+	(*BuildLog)(nil),                 // 86: repose.hostd.v1.BuildLog
+	(*AgentProc)(nil),                // 87: repose.hostd.v1.AgentProc
+	(*ProcSample)(nil),               // 88: repose.hostd.v1.ProcSample
+	(*GuestSignals)(nil),             // 89: repose.hostd.v1.GuestSignals
+	(*GuestSample)(nil),              // 90: repose.hostd.v1.GuestSample
+	(*HostSample)(nil),               // 91: repose.hostd.v1.HostSample
+	(*Samples)(nil),                  // 92: repose.hostd.v1.Samples
+	(*GuestStateChanged)(nil),        // 93: repose.hostd.v1.GuestStateChanged
+	(*AgentEvent)(nil),               // 94: repose.hostd.v1.AgentEvent
+	(*AgentQuestion)(nil),            // 95: repose.hostd.v1.AgentQuestion
+	(*GuestResting)(nil),             // 96: repose.hostd.v1.GuestResting
+	(*SnapshotDone)(nil),             // 97: repose.hostd.v1.SnapshotDone
+	(*HostWarning)(nil),              // 98: repose.hostd.v1.HostWarning
+	(*ConnectorAuthFailed)(nil),      // 99: repose.hostd.v1.ConnectorAuthFailed
+	(*OperatorLogin)(nil),            // 100: repose.hostd.v1.OperatorLogin
+	(*TriggerRunResult)(nil),         // 101: repose.hostd.v1.TriggerRunResult
+	(*TriggerRunEvent)(nil),          // 102: repose.hostd.v1.TriggerRunEvent
+	(*Event)(nil),                    // 103: repose.hostd.v1.Event
+	(*LocalSession)(nil),             // 104: repose.hostd.v1.LocalSession
+	(*GetParkPublicKeyRequest)(nil),  // 105: repose.hostd.v1.GetParkPublicKeyRequest
+	(*GetParkPublicKeyResponse)(nil), // 106: repose.hostd.v1.GetParkPublicKeyResponse
+	(*UnwrapParkKeyRequest)(nil),     // 107: repose.hostd.v1.UnwrapParkKeyRequest
+	(*UnwrapParkKeyResponse)(nil),    // 108: repose.hostd.v1.UnwrapParkKeyResponse
+	(*PresignSnapshotRequest)(nil),   // 109: repose.hostd.v1.PresignSnapshotRequest
+	(*CompletedPart)(nil),            // 110: repose.hostd.v1.CompletedPart
+	(*PresignPartURL)(nil),           // 111: repose.hostd.v1.PresignPartURL
+	(*PresignSnapshotResponse)(nil),  // 112: repose.hostd.v1.PresignSnapshotResponse
+	nil,                              // 113: repose.hostd.v1.MenuItem.OptionsEntry
+	nil,                              // 114: repose.hostd.v1.CreateGuest.EnvEntry
+	nil,                              // 115: repose.hostd.v1.StartGuest.EnvEntry
+	nil,                              // 116: repose.hostd.v1.Restore.EnvEntry
+	nil,                              // 117: repose.hostd.v1.SetLayer.GuestsEntry
+	nil,                              // 118: repose.hostd.v1.AgentPackWish.GuestsEntry
+	nil,                              // 119: repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
 }
 var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
 	1,   // 0: repose.hostd.v1.RegisterRequest.info:type_name -> repose.hostd.v1.HostInfo
@@ -11537,10 +12054,10 @@ var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
 	7,   // 3: repose.hostd.v1.ApiMessage.ack:type_name -> repose.hostd.v1.Ack
 	12,  // 4: repose.hostd.v1.HostMessage.hello:type_name -> repose.hostd.v1.Hello
 	14,  // 5: repose.hostd.v1.HostMessage.heartbeat:type_name -> repose.hostd.v1.Heartbeat
-	66,  // 6: repose.hostd.v1.HostMessage.result:type_name -> repose.hostd.v1.Result
-	90,  // 7: repose.hostd.v1.HostMessage.samples:type_name -> repose.hostd.v1.Samples
-	101, // 8: repose.hostd.v1.HostMessage.event:type_name -> repose.hostd.v1.Event
-	84,  // 9: repose.hostd.v1.HostMessage.log:type_name -> repose.hostd.v1.BuildLog
+	67,  // 6: repose.hostd.v1.HostMessage.result:type_name -> repose.hostd.v1.Result
+	92,  // 7: repose.hostd.v1.HostMessage.samples:type_name -> repose.hostd.v1.Samples
+	103, // 8: repose.hostd.v1.HostMessage.event:type_name -> repose.hostd.v1.Event
+	86,  // 9: repose.hostd.v1.HostMessage.log:type_name -> repose.hostd.v1.BuildLog
 	11,  // 10: repose.hostd.v1.GuestStatus.layer:type_name -> repose.hostd.v1.GuestLayer
 	9,   // 11: repose.hostd.v1.GuestStatus.agent_packs:type_name -> repose.hostd.v1.GuestAgentPacks
 	10,  // 12: repose.hostd.v1.GuestAgentPacks.agents:type_name -> repose.hostd.v1.GuestAgentPack
@@ -11550,16 +12067,16 @@ var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
 	16,  // 16: repose.hostd.v1.ConnectorDelivery.files:type_name -> repose.hostd.v1.ConnectorFile
 	17,  // 17: repose.hostd.v1.ConnectorDelivery.env:type_name -> repose.hostd.v1.ConnectorEnv
 	18,  // 18: repose.hostd.v1.ConnectorDelivery.products:type_name -> repose.hostd.v1.ConnectorProduct
-	110, // 19: repose.hostd.v1.MenuItem.options:type_name -> repose.hostd.v1.MenuItem.OptionsEntry
+	113, // 19: repose.hostd.v1.MenuItem.options:type_name -> repose.hostd.v1.MenuItem.OptionsEntry
 	22,  // 20: repose.hostd.v1.MenuSpec.items:type_name -> repose.hostd.v1.MenuItem
 	15,  // 21: repose.hostd.v1.CreateGuest.secrets:type_name -> repose.hostd.v1.Secret
-	111, // 22: repose.hostd.v1.CreateGuest.env:type_name -> repose.hostd.v1.CreateGuest.EnvEntry
+	114, // 22: repose.hostd.v1.CreateGuest.env:type_name -> repose.hostd.v1.CreateGuest.EnvEntry
 	46,  // 23: repose.hostd.v1.CreateGuest.triggers:type_name -> repose.hostd.v1.Trigger
 	21,  // 24: repose.hostd.v1.CreateGuest.base_image:type_name -> repose.hostd.v1.BaseImage
 	23,  // 25: repose.hostd.v1.CreateGuest.menu:type_name -> repose.hostd.v1.MenuSpec
 	19,  // 26: repose.hostd.v1.CreateGuest.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
 	15,  // 27: repose.hostd.v1.StartGuest.secrets:type_name -> repose.hostd.v1.Secret
-	112, // 28: repose.hostd.v1.StartGuest.env:type_name -> repose.hostd.v1.StartGuest.EnvEntry
+	115, // 28: repose.hostd.v1.StartGuest.env:type_name -> repose.hostd.v1.StartGuest.EnvEntry
 	46,  // 29: repose.hostd.v1.StartGuest.triggers:type_name -> repose.hostd.v1.Trigger
 	21,  // 30: repose.hostd.v1.StartGuest.base_image:type_name -> repose.hostd.v1.BaseImage
 	23,  // 31: repose.hostd.v1.StartGuest.menu:type_name -> repose.hostd.v1.MenuSpec
@@ -11567,7 +12084,7 @@ var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
 	20,  // 33: repose.hostd.v1.Build.limits:type_name -> repose.hostd.v1.Limits
 	23,  // 34: repose.hostd.v1.ApplyConfig.menu:type_name -> repose.hostd.v1.MenuSpec
 	15,  // 35: repose.hostd.v1.Restore.secrets:type_name -> repose.hostd.v1.Secret
-	113, // 36: repose.hostd.v1.Restore.env:type_name -> repose.hostd.v1.Restore.EnvEntry
+	116, // 36: repose.hostd.v1.Restore.env:type_name -> repose.hostd.v1.Restore.EnvEntry
 	37,  // 37: repose.hostd.v1.Restore.clone:type_name -> repose.hostd.v1.RestoreClone
 	46,  // 38: repose.hostd.v1.Restore.triggers:type_name -> repose.hostd.v1.Trigger
 	21,  // 39: repose.hostd.v1.Restore.base_image:type_name -> repose.hostd.v1.BaseImage
@@ -11596,88 +12113,93 @@ var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
 	47,  // 62: repose.hostd.v1.Command.set_triggers:type_name -> repose.hostd.v1.SetTriggers
 	49,  // 63: repose.hostd.v1.Command.run_trigger:type_name -> repose.hostd.v1.RunTrigger
 	48,  // 64: repose.hostd.v1.Command.write_trigger_prompt:type_name -> repose.hostd.v1.WriteTriggerPrompt
-	64,  // 65: repose.hostd.v1.Command.delete_snapshot:type_name -> repose.hostd.v1.DeleteSnapshot
-	55,  // 66: repose.hostd.v1.Command.restart_host:type_name -> repose.hostd.v1.RestartHost
+	65,  // 65: repose.hostd.v1.Command.delete_snapshot:type_name -> repose.hostd.v1.DeleteSnapshot
+	56,  // 66: repose.hostd.v1.Command.restart_host:type_name -> repose.hostd.v1.RestartHost
 	44,  // 67: repose.hostd.v1.Command.start_agent:type_name -> repose.hostd.v1.StartAgent
 	39,  // 68: repose.hostd.v1.Command.update_connectors:type_name -> repose.hostd.v1.UpdateConnectors
-	56,  // 69: repose.hostd.v1.Command.set_update_hold:type_name -> repose.hostd.v1.SetUpdateHold
-	54,  // 70: repose.hostd.v1.Command.set_workspace_binary:type_name -> repose.hostd.v1.SetWorkspaceBinary
-	51,  // 71: repose.hostd.v1.Command.prefetch_base:type_name -> repose.hostd.v1.PrefetchBase
+	57,  // 69: repose.hostd.v1.Command.set_update_hold:type_name -> repose.hostd.v1.SetUpdateHold
+	55,  // 70: repose.hostd.v1.Command.set_workspace_binary:type_name -> repose.hostd.v1.SetWorkspaceBinary
+	52,  // 71: repose.hostd.v1.Command.prefetch_base:type_name -> repose.hostd.v1.PrefetchBase
 	31,  // 72: repose.hostd.v1.Command.freeze_guest:type_name -> repose.hostd.v1.FreezeGuest
-	52,  // 73: repose.hostd.v1.Command.set_layer:type_name -> repose.hostd.v1.SetLayer
-	57,  // 74: repose.hostd.v1.Command.set_host_freeze:type_name -> repose.hostd.v1.SetHostFreeze
-	61,  // 75: repose.hostd.v1.Command.set_agent_packs:type_name -> repose.hostd.v1.SetAgentPacks
-	58,  // 76: repose.hostd.v1.Command.set_host_voice:type_name -> repose.hostd.v1.SetHostVoice
-	59,  // 77: repose.hostd.v1.Command.voice_warm:type_name -> repose.hostd.v1.VoiceWarm
-	60,  // 78: repose.hostd.v1.Command.voice_transcribe:type_name -> repose.hostd.v1.VoiceTranscribe
-	21,  // 79: repose.hostd.v1.PrefetchBase.base_image:type_name -> repose.hostd.v1.BaseImage
-	53,  // 80: repose.hostd.v1.SetLayer.releases:type_name -> repose.hostd.v1.LayerRelease
-	114, // 81: repose.hostd.v1.SetLayer.guests:type_name -> repose.hostd.v1.SetLayer.GuestsEntry
-	62,  // 82: repose.hostd.v1.SetAgentPacks.agents:type_name -> repose.hostd.v1.AgentPackWish
-	63,  // 83: repose.hostd.v1.AgentPackWish.releases:type_name -> repose.hostd.v1.AgentPackRelease
-	115, // 84: repose.hostd.v1.AgentPackWish.guests:type_name -> repose.hostd.v1.AgentPackWish.GuestsEntry
-	65,  // 85: repose.hostd.v1.Result.error:type_name -> repose.hostd.v1.Error
-	71,  // 86: repose.hostd.v1.Result.create:type_name -> repose.hostd.v1.CreateResult
-	73,  // 87: repose.hostd.v1.Result.stop:type_name -> repose.hostd.v1.StopResult
-	74,  // 88: repose.hostd.v1.Result.build:type_name -> repose.hostd.v1.BuildResult
-	75,  // 89: repose.hostd.v1.Result.apply:type_name -> repose.hostd.v1.ApplyResult
-	77,  // 90: repose.hostd.v1.Result.snapshot:type_name -> repose.hostd.v1.SnapshotResult
-	81,  // 91: repose.hostd.v1.Result.exec:type_name -> repose.hostd.v1.ExecResult
-	76,  // 92: repose.hostd.v1.Result.start:type_name -> repose.hostd.v1.StartResult
-	78,  // 93: repose.hostd.v1.Result.pause:type_name -> repose.hostd.v1.PauseResult
-	79,  // 94: repose.hostd.v1.Result.wake:type_name -> repose.hostd.v1.WakeResult
-	82,  // 95: repose.hostd.v1.Result.say:type_name -> repose.hostd.v1.SayResult
-	99,  // 96: repose.hostd.v1.Result.trigger_run:type_name -> repose.hostd.v1.TriggerRunResult
-	69,  // 97: repose.hostd.v1.Result.restart:type_name -> repose.hostd.v1.RestartResult
-	83,  // 98: repose.hostd.v1.Result.start_agent:type_name -> repose.hostd.v1.StartAgentResult
-	80,  // 99: repose.hostd.v1.Result.freeze:type_name -> repose.hostd.v1.FreezeResult
-	67,  // 100: repose.hostd.v1.Result.voice_warm:type_name -> repose.hostd.v1.VoiceWarmResult
-	68,  // 101: repose.hostd.v1.Result.voice_transcribe:type_name -> repose.hostd.v1.VoiceTranscribeResult
-	70,  // 102: repose.hostd.v1.CreateResult.boot:type_name -> repose.hostd.v1.BootTimings
-	65,  // 103: repose.hostd.v1.CreateResult.menu_error:type_name -> repose.hostd.v1.Error
-	72,  // 104: repose.hostd.v1.CreateResult.vm:type_name -> repose.hostd.v1.VmSize
-	65,  // 105: repose.hostd.v1.StartResult.boot_error:type_name -> repose.hostd.v1.Error
-	70,  // 106: repose.hostd.v1.StartResult.boot:type_name -> repose.hostd.v1.BootTimings
-	65,  // 107: repose.hostd.v1.StartResult.menu_error:type_name -> repose.hostd.v1.Error
-	72,  // 108: repose.hostd.v1.StartResult.vm:type_name -> repose.hostd.v1.VmSize
-	85,  // 109: repose.hostd.v1.GuestSignals.agents:type_name -> repose.hostd.v1.AgentProc
-	87,  // 110: repose.hostd.v1.GuestSample.signals:type_name -> repose.hostd.v1.GuestSignals
-	86,  // 111: repose.hostd.v1.GuestSample.procs:type_name -> repose.hostd.v1.ProcSample
-	72,  // 112: repose.hostd.v1.GuestSample.vm:type_name -> repose.hostd.v1.VmSize
-	88,  // 113: repose.hostd.v1.Samples.guests:type_name -> repose.hostd.v1.GuestSample
-	89,  // 114: repose.hostd.v1.Samples.host:type_name -> repose.hostd.v1.HostSample
-	91,  // 115: repose.hostd.v1.Event.guest_state_changed:type_name -> repose.hostd.v1.GuestStateChanged
-	92,  // 116: repose.hostd.v1.Event.agent_event:type_name -> repose.hostd.v1.AgentEvent
-	95,  // 117: repose.hostd.v1.Event.snapshot_done:type_name -> repose.hostd.v1.SnapshotDone
-	96,  // 118: repose.hostd.v1.Event.host_warning:type_name -> repose.hostd.v1.HostWarning
-	98,  // 119: repose.hostd.v1.Event.operator_login:type_name -> repose.hostd.v1.OperatorLogin
-	93,  // 120: repose.hostd.v1.Event.agent_question:type_name -> repose.hostd.v1.AgentQuestion
-	94,  // 121: repose.hostd.v1.Event.guest_resting:type_name -> repose.hostd.v1.GuestResting
-	100, // 122: repose.hostd.v1.Event.trigger_run:type_name -> repose.hostd.v1.TriggerRunEvent
-	97,  // 123: repose.hostd.v1.Event.connector_auth_failed:type_name -> repose.hostd.v1.ConnectorAuthFailed
-	11,  // 124: repose.hostd.v1.Event.guest_layer:type_name -> repose.hostd.v1.GuestLayer
-	9,   // 125: repose.hostd.v1.Event.guest_agent_packs:type_name -> repose.hostd.v1.GuestAgentPacks
-	0,   // 126: repose.hostd.v1.PresignSnapshotRequest.op:type_name -> repose.hostd.v1.PresignSnapshotRequest.Op
-	116, // 127: repose.hostd.v1.PresignSnapshotRequest.metadata:type_name -> repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
-	107, // 128: repose.hostd.v1.PresignSnapshotRequest.parts:type_name -> repose.hostd.v1.CompletedPart
-	108, // 129: repose.hostd.v1.PresignSnapshotResponse.part_urls:type_name -> repose.hostd.v1.PresignPartURL
-	3,   // 130: repose.hostd.v1.HostService.Register:input_type -> repose.hostd.v1.RegisterRequest
-	3,   // 131: repose.hostd.v1.HostService.Rotate:input_type -> repose.hostd.v1.RegisterRequest
-	6,   // 132: repose.hostd.v1.HostService.Session:input_type -> repose.hostd.v1.HostMessage
-	102, // 133: repose.hostd.v1.HostService.GetParkPublicKey:input_type -> repose.hostd.v1.GetParkPublicKeyRequest
-	104, // 134: repose.hostd.v1.HostService.UnwrapParkKey:input_type -> repose.hostd.v1.UnwrapParkKeyRequest
-	106, // 135: repose.hostd.v1.HostService.PresignSnapshot:input_type -> repose.hostd.v1.PresignSnapshotRequest
-	4,   // 136: repose.hostd.v1.HostService.Register:output_type -> repose.hostd.v1.RegisterResponse
-	4,   // 137: repose.hostd.v1.HostService.Rotate:output_type -> repose.hostd.v1.RegisterResponse
-	5,   // 138: repose.hostd.v1.HostService.Session:output_type -> repose.hostd.v1.ApiMessage
-	103, // 139: repose.hostd.v1.HostService.GetParkPublicKey:output_type -> repose.hostd.v1.GetParkPublicKeyResponse
-	105, // 140: repose.hostd.v1.HostService.UnwrapParkKey:output_type -> repose.hostd.v1.UnwrapParkKeyResponse
-	109, // 141: repose.hostd.v1.HostService.PresignSnapshot:output_type -> repose.hostd.v1.PresignSnapshotResponse
-	136, // [136:142] is the sub-list for method output_type
-	130, // [130:136] is the sub-list for method input_type
-	130, // [130:130] is the sub-list for extension type_name
-	130, // [130:130] is the sub-list for extension extendee
-	0,   // [0:130] is the sub-list for field type_name
+	53,  // 73: repose.hostd.v1.Command.set_layer:type_name -> repose.hostd.v1.SetLayer
+	58,  // 74: repose.hostd.v1.Command.set_host_freeze:type_name -> repose.hostd.v1.SetHostFreeze
+	62,  // 75: repose.hostd.v1.Command.set_agent_packs:type_name -> repose.hostd.v1.SetAgentPacks
+	59,  // 76: repose.hostd.v1.Command.set_host_voice:type_name -> repose.hostd.v1.SetHostVoice
+	60,  // 77: repose.hostd.v1.Command.voice_warm:type_name -> repose.hostd.v1.VoiceWarm
+	61,  // 78: repose.hostd.v1.Command.voice_transcribe:type_name -> repose.hostd.v1.VoiceTranscribe
+	51,  // 79: repose.hostd.v1.Command.sync_local_edge:type_name -> repose.hostd.v1.SyncLocalEdge
+	21,  // 80: repose.hostd.v1.PrefetchBase.base_image:type_name -> repose.hostd.v1.BaseImage
+	54,  // 81: repose.hostd.v1.SetLayer.releases:type_name -> repose.hostd.v1.LayerRelease
+	117, // 82: repose.hostd.v1.SetLayer.guests:type_name -> repose.hostd.v1.SetLayer.GuestsEntry
+	63,  // 83: repose.hostd.v1.SetAgentPacks.agents:type_name -> repose.hostd.v1.AgentPackWish
+	64,  // 84: repose.hostd.v1.AgentPackWish.releases:type_name -> repose.hostd.v1.AgentPackRelease
+	118, // 85: repose.hostd.v1.AgentPackWish.guests:type_name -> repose.hostd.v1.AgentPackWish.GuestsEntry
+	66,  // 86: repose.hostd.v1.Result.error:type_name -> repose.hostd.v1.Error
+	72,  // 87: repose.hostd.v1.Result.create:type_name -> repose.hostd.v1.CreateResult
+	75,  // 88: repose.hostd.v1.Result.stop:type_name -> repose.hostd.v1.StopResult
+	76,  // 89: repose.hostd.v1.Result.build:type_name -> repose.hostd.v1.BuildResult
+	77,  // 90: repose.hostd.v1.Result.apply:type_name -> repose.hostd.v1.ApplyResult
+	79,  // 91: repose.hostd.v1.Result.snapshot:type_name -> repose.hostd.v1.SnapshotResult
+	83,  // 92: repose.hostd.v1.Result.exec:type_name -> repose.hostd.v1.ExecResult
+	78,  // 93: repose.hostd.v1.Result.start:type_name -> repose.hostd.v1.StartResult
+	80,  // 94: repose.hostd.v1.Result.pause:type_name -> repose.hostd.v1.PauseResult
+	81,  // 95: repose.hostd.v1.Result.wake:type_name -> repose.hostd.v1.WakeResult
+	84,  // 96: repose.hostd.v1.Result.say:type_name -> repose.hostd.v1.SayResult
+	101, // 97: repose.hostd.v1.Result.trigger_run:type_name -> repose.hostd.v1.TriggerRunResult
+	70,  // 98: repose.hostd.v1.Result.restart:type_name -> repose.hostd.v1.RestartResult
+	85,  // 99: repose.hostd.v1.Result.start_agent:type_name -> repose.hostd.v1.StartAgentResult
+	82,  // 100: repose.hostd.v1.Result.freeze:type_name -> repose.hostd.v1.FreezeResult
+	68,  // 101: repose.hostd.v1.Result.voice_warm:type_name -> repose.hostd.v1.VoiceWarmResult
+	69,  // 102: repose.hostd.v1.Result.voice_transcribe:type_name -> repose.hostd.v1.VoiceTranscribeResult
+	71,  // 103: repose.hostd.v1.CreateResult.boot:type_name -> repose.hostd.v1.BootTimings
+	66,  // 104: repose.hostd.v1.CreateResult.menu_error:type_name -> repose.hostd.v1.Error
+	73,  // 105: repose.hostd.v1.CreateResult.vm:type_name -> repose.hostd.v1.VmSize
+	74,  // 106: repose.hostd.v1.StopResult.packs:type_name -> repose.hostd.v1.SnapshotPackInfo
+	66,  // 107: repose.hostd.v1.StartResult.boot_error:type_name -> repose.hostd.v1.Error
+	71,  // 108: repose.hostd.v1.StartResult.boot:type_name -> repose.hostd.v1.BootTimings
+	66,  // 109: repose.hostd.v1.StartResult.menu_error:type_name -> repose.hostd.v1.Error
+	73,  // 110: repose.hostd.v1.StartResult.vm:type_name -> repose.hostd.v1.VmSize
+	74,  // 111: repose.hostd.v1.SnapshotResult.packs:type_name -> repose.hostd.v1.SnapshotPackInfo
+	87,  // 112: repose.hostd.v1.GuestSignals.agents:type_name -> repose.hostd.v1.AgentProc
+	89,  // 113: repose.hostd.v1.GuestSample.signals:type_name -> repose.hostd.v1.GuestSignals
+	88,  // 114: repose.hostd.v1.GuestSample.procs:type_name -> repose.hostd.v1.ProcSample
+	73,  // 115: repose.hostd.v1.GuestSample.vm:type_name -> repose.hostd.v1.VmSize
+	90,  // 116: repose.hostd.v1.Samples.guests:type_name -> repose.hostd.v1.GuestSample
+	91,  // 117: repose.hostd.v1.Samples.host:type_name -> repose.hostd.v1.HostSample
+	74,  // 118: repose.hostd.v1.SnapshotDone.packs:type_name -> repose.hostd.v1.SnapshotPackInfo
+	93,  // 119: repose.hostd.v1.Event.guest_state_changed:type_name -> repose.hostd.v1.GuestStateChanged
+	94,  // 120: repose.hostd.v1.Event.agent_event:type_name -> repose.hostd.v1.AgentEvent
+	97,  // 121: repose.hostd.v1.Event.snapshot_done:type_name -> repose.hostd.v1.SnapshotDone
+	98,  // 122: repose.hostd.v1.Event.host_warning:type_name -> repose.hostd.v1.HostWarning
+	100, // 123: repose.hostd.v1.Event.operator_login:type_name -> repose.hostd.v1.OperatorLogin
+	95,  // 124: repose.hostd.v1.Event.agent_question:type_name -> repose.hostd.v1.AgentQuestion
+	96,  // 125: repose.hostd.v1.Event.guest_resting:type_name -> repose.hostd.v1.GuestResting
+	102, // 126: repose.hostd.v1.Event.trigger_run:type_name -> repose.hostd.v1.TriggerRunEvent
+	99,  // 127: repose.hostd.v1.Event.connector_auth_failed:type_name -> repose.hostd.v1.ConnectorAuthFailed
+	11,  // 128: repose.hostd.v1.Event.guest_layer:type_name -> repose.hostd.v1.GuestLayer
+	9,   // 129: repose.hostd.v1.Event.guest_agent_packs:type_name -> repose.hostd.v1.GuestAgentPacks
+	104, // 130: repose.hostd.v1.Event.local_session:type_name -> repose.hostd.v1.LocalSession
+	0,   // 131: repose.hostd.v1.PresignSnapshotRequest.op:type_name -> repose.hostd.v1.PresignSnapshotRequest.Op
+	119, // 132: repose.hostd.v1.PresignSnapshotRequest.metadata:type_name -> repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
+	110, // 133: repose.hostd.v1.PresignSnapshotRequest.parts:type_name -> repose.hostd.v1.CompletedPart
+	111, // 134: repose.hostd.v1.PresignSnapshotResponse.part_urls:type_name -> repose.hostd.v1.PresignPartURL
+	3,   // 135: repose.hostd.v1.HostService.Register:input_type -> repose.hostd.v1.RegisterRequest
+	3,   // 136: repose.hostd.v1.HostService.Rotate:input_type -> repose.hostd.v1.RegisterRequest
+	6,   // 137: repose.hostd.v1.HostService.Session:input_type -> repose.hostd.v1.HostMessage
+	105, // 138: repose.hostd.v1.HostService.GetParkPublicKey:input_type -> repose.hostd.v1.GetParkPublicKeyRequest
+	107, // 139: repose.hostd.v1.HostService.UnwrapParkKey:input_type -> repose.hostd.v1.UnwrapParkKeyRequest
+	109, // 140: repose.hostd.v1.HostService.PresignSnapshot:input_type -> repose.hostd.v1.PresignSnapshotRequest
+	4,   // 141: repose.hostd.v1.HostService.Register:output_type -> repose.hostd.v1.RegisterResponse
+	4,   // 142: repose.hostd.v1.HostService.Rotate:output_type -> repose.hostd.v1.RegisterResponse
+	5,   // 143: repose.hostd.v1.HostService.Session:output_type -> repose.hostd.v1.ApiMessage
+	106, // 144: repose.hostd.v1.HostService.GetParkPublicKey:output_type -> repose.hostd.v1.GetParkPublicKeyResponse
+	108, // 145: repose.hostd.v1.HostService.UnwrapParkKey:output_type -> repose.hostd.v1.UnwrapParkKeyResponse
+	112, // 146: repose.hostd.v1.HostService.PresignSnapshot:output_type -> repose.hostd.v1.PresignSnapshotResponse
+	141, // [141:147] is the sub-list for method output_type
+	135, // [135:141] is the sub-list for method input_type
+	135, // [135:135] is the sub-list for extension type_name
+	135, // [135:135] is the sub-list for extension extendee
+	0,   // [0:135] is the sub-list for field type_name
 }
 
 func init() { file_repose_hostd_v1_hostd_proto_init() }
@@ -11736,8 +12258,9 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		(*Command_SetHostVoice)(nil),
 		(*Command_VoiceWarm)(nil),
 		(*Command_VoiceTranscribe)(nil),
+		(*Command_SyncLocalEdge)(nil),
 	}
-	file_repose_hostd_v1_hostd_proto_msgTypes[65].OneofWrappers = []any{
+	file_repose_hostd_v1_hostd_proto_msgTypes[66].OneofWrappers = []any{
 		(*Result_Create)(nil),
 		(*Result_Stop)(nil),
 		(*Result_Build)(nil),
@@ -11755,10 +12278,10 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		(*Result_VoiceWarm)(nil),
 		(*Result_VoiceTranscribe)(nil),
 	}
-	file_repose_hostd_v1_hostd_proto_msgTypes[70].OneofWrappers = []any{}
-	file_repose_hostd_v1_hostd_proto_msgTypes[75].OneofWrappers = []any{}
-	file_repose_hostd_v1_hostd_proto_msgTypes[87].OneofWrappers = []any{}
-	file_repose_hostd_v1_hostd_proto_msgTypes[100].OneofWrappers = []any{
+	file_repose_hostd_v1_hostd_proto_msgTypes[71].OneofWrappers = []any{}
+	file_repose_hostd_v1_hostd_proto_msgTypes[77].OneofWrappers = []any{}
+	file_repose_hostd_v1_hostd_proto_msgTypes[89].OneofWrappers = []any{}
+	file_repose_hostd_v1_hostd_proto_msgTypes[102].OneofWrappers = []any{
 		(*Event_GuestStateChanged)(nil),
 		(*Event_AgentEvent)(nil),
 		(*Event_SnapshotDone)(nil),
@@ -11770,6 +12293,7 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		(*Event_ConnectorAuthFailed)(nil),
 		(*Event_GuestLayer)(nil),
 		(*Event_GuestAgentPacks)(nil),
+		(*Event_LocalSession)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -11777,7 +12301,7 @@ func file_repose_hostd_v1_hostd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_repose_hostd_v1_hostd_proto_rawDesc), len(file_repose_hostd_v1_hostd_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   116,
+			NumMessages:   119,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

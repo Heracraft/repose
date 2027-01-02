@@ -311,7 +311,110 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	set.Flags().BoolVarP(&setYes, "yes", "y", false, "skip the confirmation")
 	set.Flags().BoolVar(&g.json, "json", false, "print the setting as JSON")
 
-	root.AddCommand(add, run, list, rm, restart, hold, set)
+	storage := &cobra.Command{
+		Use:   "storage",
+		Short: "Configure an S3-compatible bucket for owned-host snapshots",
+		Long: "Store snapshots from your own hosts in an S3-compatible bucket (AWS S3,\n" +
+			"Cloudflare R2, Backblaze B2, or MinIO) so snapshots survive a dead host.\n" +
+			"Alone, show the current configuration.",
+		Example: "  repose host storage\n" +
+			"  repose host storage set --bucket my-snaps --region us-east-1\n" +
+			"  repose host storage test\n" +
+			"  repose host storage rm",
+	}
+	storage.PersistentFlags().BoolVar(&g.json, "json", false, "print the answer as JSON")
+
+	storageShow := &cobra.Command{
+		Use:   "show",
+		Short: "Show off-host snapshot storage",
+		Args:  noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return HostStorageShowCmd(cmd.Context(), e)
+		},
+	}
+
+	var storageBucket, storageRegion, storageEndpoint, storagePrefix string
+	var storageNoSSE bool
+	storageSet := &cobra.Command{
+		Use:   "set",
+		Short: "Set an S3-compatible bucket for owned-host snapshots",
+		Long: "Configure your S3-compatible bucket for owned-host snapshots.\n" +
+			"Uses AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY when set, or\n" +
+			"prompts with hidden secret input.",
+		Example: "  repose host storage set --bucket snaps --region us-east-1\n" +
+			"  repose host storage set --bucket snaps --region auto \\\n" +
+			"    --endpoint https://acct.r2.cloudflarestorage.com --no-sse",
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return HostStorageSetCmd(cmd.Context(), e, HostStorageSetOptions{
+				Bucket:     storageBucket,
+				Region:     storageRegion,
+				Endpoint:   storageEndpoint,
+				Prefix:     storagePrefix,
+				DisableSSE: storageNoSSE,
+				Stdin:      cmd.InOrStdin(),
+			})
+		},
+	}
+	storageSet.Flags().StringVar(&storageBucket, "bucket", "", "S3 bucket name")
+	storageSet.Flags().StringVar(&storageRegion, "region", "", "bucket region (for example us-east-1 or auto)")
+	storageSet.Flags().StringVar(&storageEndpoint, "endpoint", "", "custom S3-compatible endpoint URL (optional, for R2, B2 or MinIO)")
+	storageSet.Flags().StringVar(&storagePrefix, "prefix", "", "key prefix inside the bucket (optional)")
+	storageSet.Flags().BoolVar(&storageNoSSE, "no-sse", false, "skip the server-side encryption header (for R2 or MinIO)")
+
+	storageTest := &cobra.Command{
+		Use:   "test",
+		Short: "Test the configured off-host snapshot bucket",
+		Args:  noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return HostStorageTestCmd(cmd.Context(), e)
+		},
+	}
+
+	var storageRmYes bool
+	storageRm := &cobra.Command{
+		Use:        "rm",
+		Aliases:    []string{"remove"},
+		SuggestFor: []string{"delete"},
+		Short:      "Remove off-host snapshot storage",
+		Long: "Remove your off-host snapshot bucket configuration. Existing snapshots in\n" +
+			"your bucket stay there; new snapshots on your hosts stay on their disks.",
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			var confirm func(string) (bool, error)
+			if !storageRmYes {
+				if !canPrompt(os.Stdin) {
+					return exitf(ExitUsage, "Removing off-host snapshot storage needs a confirmation; pass --yes to skip it.")
+				}
+				confirm = func(prompt string) (bool, error) {
+					return askYesNo(cmd.Context(), prompt, false, "removing off-host snapshot storage")
+				}
+			}
+			return HostStorageRmCmd(cmd.Context(), e, storageRmYes, confirm)
+		},
+	}
+	storageRm.Flags().BoolVarP(&storageRmYes, "yes", "y", false, "skip the confirmation")
+
+	storage.AddCommand(storageShow, storageSet, storageTest, storageRm)
+	bareRuns(storage, storageShow)
+
+	root.AddCommand(add, run, list, rm, restart, hold, set, storage)
 	bareRuns(root, list)
 	return root
 }

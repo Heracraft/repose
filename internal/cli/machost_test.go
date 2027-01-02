@@ -294,8 +294,10 @@ func (m *d2Mac) printDomain(dom string) []byte {
 	var b strings.Builder
 	b.WriteString(dom + " = {\n\tservices = {\n")
 	for j := range m.jobs {
-		if d, label, ok := strings.Cut(j, "/"+machost.GuestPrefix); ok && d == dom {
-			fmt.Fprintf(&b, "\t\t%d\t0\t%s\n", 4242, machost.GuestPrefix+label)
+		for _, prefix := range []string{machost.GuestPrefix, machost.BasePrefix} {
+			if d, label, ok := strings.Cut(j, "/"+prefix); ok && d == dom {
+				fmt.Fprintf(&b, "\t\t%d\t0\t%s\n", 4242, prefix+label)
+			}
 		}
 	}
 	b.WriteString("\t}\n}\n")
@@ -539,9 +541,15 @@ func TestMacHostRmTakesItAllOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := macHostPaths
-	// A machine's job, its volume, and a login share attached under the root.
+	// A machine's job, a base-image NBD server job, its volume, and a login share attached under the root.
 	_ = os.MkdirAll(m.mapped(p.Launchd()), 0o755)
 	_ = os.WriteFile(m.mapped(filepath.Join(p.Launchd(), machost.GuestPrefix+"g1.plist")), []byte("x"), 0o644)
+	baseLabel := machost.BasePrefix + "2026.12.24.1-arm64"
+	_ = os.WriteFile(m.mapped(filepath.Join(p.Launchd(), baseLabel+".plist")), []byte("x"), 0o644)
+	if m.jobs == nil {
+		m.jobs = map[string]bool{}
+	}
+	m.jobs["system/"+baseLabel] = true
 	_ = os.MkdirAll(m.mapped(p.Volumes()), 0o755)
 	_ = os.WriteFile(m.mapped(filepath.Join(p.Volumes(), "g1.raw")), []byte("a disk"), 0o644)
 	share := filepath.Join(p.Root, "users", "dev", "claude-auth")
@@ -554,11 +562,16 @@ func TestMacHostRmTakesItAllOff(t *testing.T) {
 		"/bin/launchctl bootout system/" + machost.HostdLabel,
 		"/bin/launchctl bootout system/" + machost.UpdateLabel,
 		"/bin/launchctl kill SIGKILL gui/" + fmt.Sprint(os.Getuid()) + "/" + machost.GuestPrefix + "g1",
+		"/bin/launchctl kill SIGKILL system/" + baseLabel,
+		"/bin/launchctl bootout system/" + baseLabel,
 		"/usr/bin/hdiutil detach -quiet -force " + share,
 	} {
 		if !m.sudoed(w) {
 			t.Errorf("removal did not run %q: %v", w, m.sudo)
 		}
+	}
+	if strings.Contains(errOut.String(), "2 machines") {
+		t.Errorf("base-disk server was counted as a machine: %s", errOut)
 	}
 	for _, f := range []string{p.Root, machost.HostdPlist(), machost.UpdatePlist(), machost.NewsyslogConf, machost.LogDir} {
 		if _, err := os.Stat(m.mapped(f)); err == nil {

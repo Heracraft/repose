@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2229,4 +2230,190 @@ func shortRandHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// ---------- What one request is: its folder and its key ----------
+
+// approvalGroupKey is the same for two requests only when their kind, tool,
+// folder, branch and whole tool input are the same. The line a card shows is
+// a preview: two edits to one path look alike there and are not the same
+// request, and one command in two worktrees is two commands.
+func approvalGroupKey(kind, toolName, cwd, branch string, input []byte) string {
+	h := sha256.New()
+	for _, part := range []string{kind, strings.ToLower(toolName), cwd, branch} {
+		_, _ = fmt.Fprintf(h, "%d:%s\n", len(part), part)
+	}
+	_, _ = h.Write(bytes.TrimSpace(input))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// ---------- The daemon's own verbs, in supervised mode ----------
+
+// ownVerbs are the repose-workspace commands an agent runs to read or write
+// its own thread's desk and line (docs/interfaces/workspace-attention.md).
+// In supervised mode a request to run exactly one of them is allowed without
+// a card: asking the person whether the agent may learn where the person is
+// would be circular.
+var ownVerbs = map[string]bool{"desk": true, "here": true, "handoff": true}
+
+// shellToolNames are the tool names under which agents ask to run a command.
+var shellToolNames = map[string]bool{"bash": true, "run_command": true, "shell": true, "exec": true}
+
+// commandKeys are the input keys under which those tools carry the line.
+var commandKeys = []string{"command", "CommandLine", "cmd"}
+
+// splitPlainCommand cuts a command line into arguments when it holds no shell
+// syntax at all: no pipe, list, redirect, substitution, expansion, glob,
+// group, escape, comment or line break. Single and double quotes hold one
+// argument each; a `$`, a backtick or a backslash is refused inside them too.
+// ok is false for anything a shell would do more with than start one program.
+func splitPlainCommand(line string) (argv []string, ok bool) {
+	var cur strings.Builder
+	inWord := false
+	quote := rune(0)
+	for _, r := range line {
+		if r == '$' || r == '`' || r == '\\' || r == '\n' || r == '\r' || r == 0 {
+			return nil, false
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote, inWord = r, true
+		case ' ', '\t':
+			if inWord {
+				argv = append(argv, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case '|', ';', '&', '<', '>', '(', ')', '{', '}', '*', '?', '[', ']', '~', '!', '#':
+			return nil, false
+		default:
+			inWord = true
+			cur.WriteRune(r)
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inWord {
+		argv = append(argv, cur.String())
+	}
+	return argv, len(argv) > 0
+}
+
+// resolveOnPath finds the program a shell would start for a bare name. ok is
+// false when the answer depends on the folder the shell stands in: an empty
+// or relative PATH entry before the match.
+func resolveOnPath(name, pathEnv string) (string, bool) {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return "", false
+		}
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// ownVerbCommand reports whether line starts this daemon's own program with
+// one of ownVerbs, for the thread that asks, and nothing else. exe is the
+// daemon's program; pathEnv is the PATH agents get.
+//
+// The line names the program itself: `repose-workspace`, found on PATH, or an
+// absolute path. A line that starts any other program is refused, a shell
+// included, whatever that program is called and whatever it is asked to run:
+// a file named bash in a cloned repository is not a shell (Round 2 council,
+// 2026-12-28). The program found must be the daemon's own file.
+func ownVerbCommand(line, threadID, exe, pathEnv string) bool {
+	argv, ok := splitPlainCommand(line)
+	if !ok || len(argv) < 2 || exe == "" || threadID == "" {
+		return false
+	}
+	prog := argv[0]
+	switch {
+	case prog == "repose-workspace":
+		found, ok := resolveOnPath(prog, pathEnv)
+		if !ok {
+			return false
+		}
+		prog = found
+	case !filepath.IsAbs(prog):
+		return false
+	}
+	own, err := os.Stat(exe)
+	if err != nil {
+		return false
+	}
+	// Stat follows links: a link to the daemon's program is that program.
+	asked, err := os.Stat(prog)
+	if err != nil || !os.SameFile(own, asked) {
+		return false
+	}
+	if !ownVerbs[argv[1]] {
+		return false
+	}
+	for i := 2; i < len(argv); i++ {
+		arg := argv[i]
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		switch name {
+		case "socket", "addr":
+			return false
+		case "thread":
+			if !hasValue {
+				if i+1 >= len(argv) {
+					return false
+				}
+				value = argv[i+1]
+			}
+			if value != threadID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+var ownExecutable = sync.OnceValue(func() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
+})
+
+// allowsOwnVerb reports whether a tool request in a supervised thread is one
+// call to this daemon's own verbs for that thread. The input carries the line
+// under exactly one key: with two, the card and the agent's shell could read
+// different ones.
+func allowsOwnVerb(toolName string, input json.RawMessage, threadID string) bool {
+	if !shellToolNames[strings.ToLower(toolName)] {
+		return false
+	}
+	var in map[string]any
+	if json.Unmarshal(input, &in) != nil {
+		return false
+	}
+	line, found := "", 0
+	for _, key := range commandKeys {
+		if _, ok := in[key]; ok {
+			found++
+			line, _ = in[key].(string)
+		}
+	}
+	if found != 1 || line == "" {
+		return false
+	}
+	return ownVerbCommand(line, threadID, ownExecutable(), os.Getenv("PATH"))
 }

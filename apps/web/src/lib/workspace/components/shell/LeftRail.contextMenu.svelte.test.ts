@@ -536,6 +536,21 @@ describe('LeftRail right-click menus', () => {
 		await vi.waitFor(() => expect(mockStore.runLifecycle).toHaveBeenCalledWith('kanali', 'pause'));
 	});
 
+	it('offers New goal in a machine context menu and pre-selects that machine', () => {
+		mockStore.goalsSupported = true;
+		mockStore.goalsSupportedOn.mockReturnValue(true);
+		show();
+		const head = target.querySelector('[data-nav-id="machine:kanali"]');
+		const entries = menuOn(head);
+		expect(ids(entries)).toContain('new-goal');
+		run(entries, 'new-goal');
+		expect(mockStore.openStartGoalDialog).toHaveBeenCalledWith({
+			groupId: undefined,
+			machine: 'kanali'
+		});
+		mockStore.goalsSupported = false;
+	});
+
 	it('offers a stopped machine Start and no power rows', () => {
 		mockStore.machines = [makeMachine({ state: 'stopped' })];
 		mockStore.threads = [];

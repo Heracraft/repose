@@ -188,6 +188,10 @@ type Project struct {
 	// WorkspaceActiveAt is when Workspace last interacted with this project
 	// (0087, DECISIONS I-2362), used by the unattended trial CPU guard.
 	WorkspaceActiveAt *time.Time `db:"workspace_active_at"`
+	// LastSnapshotCheckAt is when a scheduled snapshot check found zero
+	// changed blocks (0102, DECISIONS I-3047), advancing the active snapshot
+	// scheduler baseline without writing a duplicate snapshot row.
+	LastSnapshotCheckAt *time.Time `db:"last_snapshot_check_at"`
 }
 
 // VMSize is projects.vm_size (DECISIONS I-1680).
@@ -224,7 +228,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, gpu, checkout, vm_size, names_failed, agent_relay, clone_repository, workspace_active_at, layer_version, layer_features`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, gpu, checkout, vm_size, names_failed, agent_relay, clone_repository, workspace_active_at, last_snapshot_check_at, layer_version, layer_features`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,
@@ -270,11 +274,15 @@ type Host struct {
 	// account's projects on an owned host, and the seat count, the
 	// waitlist and the pool gauges leave it out.
 	OwnerAccountID *uuid.UUID `db:"owner_account_id"`
-	CreatedAt      time.Time  `db:"created_at"`
-	UpdatedAt      time.Time  `db:"updated_at"`
+	// SnapshotStoreID references snapshot_stores(id) when this owned host
+	// uploads snapshots to the account's BYO S3 bucket (DECISIONS I-3048).
+	SnapshotStoreID *uuid.UUID `db:"snapshot_store_id"`
+	LocalAddrs      []string   `db:"local_addrs"`
+	CreatedAt       time.Time  `db:"created_at"`
+	UpdatedAt       time.Time  `db:"updated_at"`
 }
 
-const hostCols = `id, name, hostname, sku, provider, region, mem_bytes, vcpus, cores, pool_bytes, guest_cidr, wg_pubkey, wg_ip, state, draining, free_mem_bytes, pool_free_bytes, pool_unavailable, load1, running_guests, last_heartbeat_at, cert_serial, prev_cert_serial, cert_expires_at, nixos_system, arch, cpu_model, ch_version, join_token_hash, join_token_expires_at, registered_at, owner_account_id, created_at, updated_at`
+const hostCols = `id, name, hostname, sku, provider, region, mem_bytes, vcpus, cores, pool_bytes, guest_cidr, wg_pubkey, wg_ip, state, draining, free_mem_bytes, pool_free_bytes, pool_unavailable, load1, running_guests, last_heartbeat_at, cert_serial, prev_cert_serial, cert_expires_at, nixos_system, arch, cpu_model, ch_version, join_token_hash, join_token_expires_at, registered_at, owner_account_id, snapshot_store_id, local_addrs, created_at, updated_at`
 
 // Op is an ops row.
 type Op struct {
@@ -402,9 +410,96 @@ type Snapshot struct {
 	// GoneWithHost names the account's own host the snapshot was kept on
 	// when that host was removed, which deleted it (0052, I-1542).
 	GoneWithHost *string `db:"gone_with_host"`
+	// Format is the snapshot wire format ("extents" or "chunked-v1",
+	// 0101, DECISIONS I-3046).
+	Format string `db:"format"`
+	// UploadedBytes is the delta bytes uploaded for an incremental snapshot
+	// (0101, DECISIONS I-3046); nil for legacy snapshots.
+	UploadedBytes *int64 `db:"uploaded_bytes"`
+	// SnapshotStoreID references snapshot_stores(id) when stored in an
+	// account's BYO S3-compatible bucket (0103, DECISIONS I-3048).
+	SnapshotStoreID *uuid.UUID `db:"snapshot_store_id"`
+	// StorageBackend records where the blob lives (e.g. "byo_s3").
+	StorageBackend *string `db:"storage_backend"`
 }
 
-const snapshotCols = `id, project_id, host_id, blob_path, bytes, reason, taken_at, expires_at, deleted_at, restoring_op_id, created_at, sha256, base_version, gone_with_host`
+const snapshotCols = `id, project_id, host_id, blob_path, bytes, reason, taken_at, expires_at, deleted_at, restoring_op_id, created_at, sha256, base_version, gone_with_host, format, uploaded_bytes, snapshot_store_id, storage_backend`
+
+// SnapshotPack describes a content-addressed pack blob referenced by a
+// chunked incremental snapshot (DECISIONS I-3046).
+type SnapshotPack struct {
+	BlobPath        string
+	Bytes           int64
+	Sha256          string
+	SnapshotStoreID *uuid.UUID
+	StorageBackend  string
+}
+
+// PackPathOf reports whether blobPath is a valid content-addressed snapshot
+// pack path belonging to project p: <user_id>/<project_id>/packs/<id>.pack
+// or <project_id>/packs/<id>.pack (DECISIONS I-3046).
+func PackPathOf(p *Project, blobPath string) bool {
+	if p == nil || blobPath == "" || strings.HasPrefix(blobPath, "/") || strings.Contains(blobPath, "..") {
+		return false
+	}
+	parts := strings.Split(blobPath, "/")
+	name := parts[len(parts)-1]
+	if name == "" || name == "." || name == ".." || !strings.HasSuffix(name, ".pack") {
+		return false
+	}
+	stem := strings.TrimSuffix(name, ".pack")
+	if stem == "" {
+		return false
+	}
+	for i := 0; i < len(stem); i++ {
+		c := stem[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && c != '-' {
+			return false
+		}
+	}
+	switch len(parts) {
+	case 4:
+		return parts[0] == p.UserID.String() && parts[1] == p.ID.String() && parts[2] == "packs"
+	case 3:
+		return parts[0] == p.ID.String() && parts[1] == "packs"
+	}
+	return false
+}
+
+// RecordSnapshotPacks upserts content-addressed packs belonging to project p
+// and inserts snapshot_pack_refs linking them to snapshotID (DECISIONS I-3046).
+// Any pack path outside p's prefix is skipped and counted in skipped.
+func RecordSnapshotPacks(ctx context.Context, q Querier, p *Project, snapshotID uuid.UUID, packs []SnapshotPack) (skipped int, err error) {
+	for _, pk := range packs {
+		if !PackPathOf(p, pk.BlobPath) {
+			skipped++
+			continue
+		}
+		var packID uuid.UUID
+		err := q.QueryRow(ctx, `insert into snapshot_packs (project_id, blob_path, bytes, sha256, snapshot_store_id, storage_backend)
+			values ($1, $2, $3, $4, $5, nullif($6, ''))
+			on conflict (blob_path) do update
+			  set bytes = excluded.bytes,
+			      sha256 = excluded.sha256,
+			      snapshot_store_id = coalesce(snapshot_packs.snapshot_store_id, excluded.snapshot_store_id),
+			      storage_backend = coalesce(snapshot_packs.storage_backend, excluded.storage_backend),
+			      deleted_at = null
+			where snapshot_packs.project_id = excluded.project_id
+			returning id`, p.ID, pk.BlobPath, pk.Bytes, pk.Sha256, pk.SnapshotStoreID, pk.StorageBackend).Scan(&packID)
+		if db.IsNoRows(err) {
+			skipped++
+			continue
+		}
+		if err != nil {
+			return skipped, err
+		}
+		if _, err := q.Exec(ctx, `insert into snapshot_pack_refs (snapshot_id, pack_id)
+			values ($1, $2) on conflict do nothing`, snapshotID, packID); err != nil {
+			return skipped, err
+		}
+	}
+	return skipped, nil
+}
 
 // Event is an events row.
 type Event struct {

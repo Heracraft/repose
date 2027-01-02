@@ -20,8 +20,10 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/metrics"
@@ -95,6 +97,11 @@ type Config struct {
 	FirstMaxBackoff time.Duration
 	// Backoff overrides the schedule (tests).
 	BackoffBase time.Duration
+	// OnPermissionDenied fires when api refuses Session with PermissionDenied
+	// (host retired or lost) so localedge shuts down immediately (DECISIONS I-3041).
+	OnPermissionDenied func()
+	// OnHeartbeatSent fires after each Heartbeat is sent on an active stream.
+	OnHeartbeatSent func()
 }
 
 // Stream is the running connection manager. It implements guest.Emitter.
@@ -324,6 +331,9 @@ func (s *Stream) Run(ctx context.Context) {
 		}
 		err := s.session(ctx)
 		s.setConnected(false)
+		if err != nil && status.Code(err) == codes.PermissionDenied && s.cfg.OnPermissionDenied != nil {
+			s.cfg.OnPermissionDenied()
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -364,6 +374,14 @@ func (s *Stream) session(ctx context.Context) error {
 	}
 	defer closeFn()
 	if err := sess.Send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Hello{Hello: s.host.Hello()}}); err != nil {
+		// In gRPC bidi streams, Send returns io.EOF when the server closes the
+		// stream with a non-OK status (such as PermissionDenied for a retired
+		// host); call Recv to retrieve the actual gRPC status error.
+		if errors.Is(err, io.EOF) {
+			if _, rerr := sess.Recv(); rerr != nil {
+				return rerr
+			}
+		}
 		return err
 	}
 	s.setConnected(true)
@@ -384,6 +402,18 @@ func (s *Stream) session(ctx context.Context) error {
 	}()
 	select {
 	case err = <-sendErr:
+		// If Send returned io.EOF because the server ended the stream with a
+		// gRPC status, give receiver a moment to surface the real status code
+		// before cancelling sctx.
+		if errors.Is(err, io.EOF) {
+			select {
+			case rerr := <-recvErr:
+				if rerr != nil {
+					err = rerr
+				}
+			case <-time.After(2 * time.Second):
+			}
+		}
 	case err = <-recvErr:
 	case <-s.reconnect:
 		err = errors.New("reconnect requested")
@@ -427,9 +457,15 @@ func (s *Stream) sender(ctx context.Context, sess hostdv1.HostService_SessionCli
 			if err := sess.Send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: s.host.Heartbeat()}}); err != nil {
 				return err
 			}
+			if s.cfg.OnHeartbeatSent != nil {
+				s.cfg.OnHeartbeatSent()
+			}
 		case <-s.hbKick:
 			if err := sess.Send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: s.host.Heartbeat()}}); err != nil {
 				return err
+			}
+			if s.cfg.OnHeartbeatSent != nil {
+				s.cfg.OnHeartbeatSent()
 			}
 		case <-s.kick:
 			if err := s.flushSamples(sess); err != nil {

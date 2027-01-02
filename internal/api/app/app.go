@@ -32,6 +32,7 @@ import (
 	"github.com/heracraft/repose/internal/api/idle"
 	"github.com/heracraft/repose/internal/api/layerrollout"
 	"github.com/heracraft/repose/internal/api/lifecycle"
+	"github.com/heracraft/repose/internal/api/localedge"
 	"github.com/heracraft/repose/internal/api/meter"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/notify"
@@ -79,11 +80,13 @@ type App struct {
 	ca               *ca.CA
 	hostMgr          *hostmgr.Server
 	blob             snapshots.BlobStore
+	byoStores        *snapshots.BYOManager
 	hostUpdates      *hostupdate.Service
 	workspaceUpdates *workspaceupdate.Service
 	layers           *layerrollout.Service
 	agentPacks       *layerrollout.AgentService
 	basePrefetch     *baseprefetch.Service
+	localEdge        *localedge.Service
 	cliLatest        *clirelease.Latest // nil reads no release (I-626)
 	engine           *ops.Engine
 	logs             *buildlog.Store
@@ -193,6 +196,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.meterIn = meter.New(a.pool, a.m, log)
 	a.hostMgr = hostmgr.New(a.pool, a.ca.X509(), cfg.ReplicaID, a.m, log)
 	a.hostMgr.SetHostCAPub(a.ca.HostCAPub)
+	a.byoStores = snapshots.NewBYOManager(a.pool, a.sec, log)
+	a.hostMgr.SetBYOPresigner(a.byoStores)
 	if err := a.setupSnapshots(ctx); err != nil {
 		return nil, err
 	}
@@ -236,6 +241,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.agentPacks = &layerrollout.AgentService{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	// Proactive erofs base image prefetch onto ready hosts (DECISIONS I-2108).
 	a.basePrefetch = &baseprefetch.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
+	// Owned-host direct LAN/VPN SSH edge sync & revocation push (DECISIONS I-3041).
+	a.localEdge = localedge.New(a.pool, a.ca, a.hostMgr, log)
 	a.say = say.New(a.pool, a.hostMgr, log)
 	a.say.Metrics = a.m
 	a.events.SetSays(a.say)
@@ -318,6 +325,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.agentPacks.OnHello(ctx, hostID, h) // DECISIONS I-2777
 			// Warm the latest erofs base bundle in the background (DECISIONS I-2108).
 			a.basePrefetch.OnHello(ctx, hostID, h)
+			// Sync owned-host local SSH edge host cert & revocations (DECISIONS I-3041).
+			a.localEdge.OnHello(ctx, hostID, h)
 			return nil
 		},
 		Heartbeat: a.hostUpdates.OnHeartbeat,
@@ -363,6 +372,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				return true
 			}
 			if a.agentPacks.OnEvent(ctx, hostID, ev) { // a machine's per-agent packs (I-2777)
+				return true
+			}
+			if a.localEdge.OnEvent(ctx, hostID, ev) { // owned-host local SSH session open/close (I-3041)
 				return true
 			}
 			return a.events.OnEvent(ctx, hostID, ev)
@@ -541,6 +553,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		WebhookRoutes: a.routes,
 		Slack:         a.slack,
 		WebPush:       a.webpush,
+		BYOStores:     a.byoStores,
 		Triggers:      a.triggers,
 		Connectors:    a.connectors,
 		HostUpdates:   a.hostUpdates,
@@ -706,6 +719,8 @@ func (a *App) Run(ctx context.Context) error {
 		go a.basePrefetch.Run(bg)
 		// Account-wide host GPU voice handoff worker (DECISIONS I-2819).
 		go a.voice.Run(bg)
+		// Owned-host local SSH edge revocation listener & safety sync (DECISIONS I-3041).
+		go a.localEdge.Run(bg)
 		go a.loops(bg)
 	}
 	if a.cfg.MetricsListen != "" && a.cfg.MetricsListen != "off" {
@@ -779,8 +794,13 @@ func (a *App) loops(ctx context.Context) {
 	}
 	expiry := snapshots.New(a.pool, blob, a.m, a.log)
 	expiry.Hosts = hostSnapshots{a.hostMgr}
+	expiry.BYOStores = a.byoStores
 	go expiry.Run(ctx, 24*time.Hour)
 	go expiry.RunAgeGauge(ctx, time.Hour)
+	if a.engine != nil {
+		snapSched := snapshots.NewScheduler(a.pool, a.engine, a.log)
+		go snapSched.Run(ctx, snapshots.DefaultScheduleInterval)
+	}
 	rollup := billing.NewRollup(a.pool, a.m, a.log)
 	// The burst allowance (DECISIONS I-1128). It reads usage_hours, so
 	// it runs beside the rollup that fills them and under the same lock.

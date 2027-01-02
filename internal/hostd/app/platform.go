@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 	"github.com/heracraft/repose/internal/hostd/guest"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/shell"
@@ -21,6 +22,9 @@ type platform struct {
 	noSlice bool
 	// volumes replaces the LVM thin pool.
 	volumes func(r shell.Runner) lvm.LVM
+	// units starts what outlives hostd and is no machine (basedisk's
+	// server): systemd's own on Linux.
+	units func(r shell.Runner) basedisk.Units
 	// park replaces the park's key and image volume.
 	park func(o Options, log *slog.Logger) (guest.ParkConfig, guest.ParkDeps)
 	// adapt replaces the rest of the host facilities in the manager's

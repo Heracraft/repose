@@ -1,18 +1,17 @@
 Your account is ready
 
-1. Install the CLI
-   curl -fsSL https://repose.run/install.sh | sh
+Run Claude Code, Codex, and your other agents in isolated Linux VMs on our cloud, your x86 server, or a Mac mini. Approve scoped cloud access, trigger runs from webhooks or schedules, and work from Workspace, Desktop, or SSH.
 
-2. Run it in a project
-   repose run
+Open Workspace: https://repose.run/workspace
 
-3. Choose a plan on the dashboard
+Download Desktop: https://repose.run/download
 
-Choose a plan: https://repose.run/billing
+Compare plans: https://repose.run/billing
 
-Seven days are free on any plan, with a card at checkout. The first charge is on day eight unless you cancel before then.
+Prefer the terminal? Install the CLI, then run repose run in a repo
+  curl -fsSL https://repose.run/install.sh | sh
 
-The docs: https://repose.run/docs
+Solo includes 7 days free (no card with an eligible GitHub account), and your own Mac mini or Linux server gets 14 days free.
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

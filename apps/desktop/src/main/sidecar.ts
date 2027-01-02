@@ -21,6 +21,7 @@ export interface SidecarOptions {
 	workspaceUrl?: string;
 	localDir?: string;
 	apiUrl?: string;
+	allowedOrigins?: string[];
 	binaryPath?: string;
 	resourcesPath?: string;
 	appRoot?: string;
@@ -537,6 +538,9 @@ export class SidecarManager {
 		if (opts.workspaceUrl) args.push('--workspace-url', opts.workspaceUrl);
 		if (opts.localDir) args.push('--local-dir', opts.localDir);
 		if (opts.apiUrl) args.push('--api-url', opts.apiUrl);
+		if (opts.allowedOrigins && opts.allowedOrigins.length > 0) {
+			args.push('--allowed-origin', opts.allowedOrigins.join(','));
+		}
 
 		const child = spawn(bin, args, {
 			stdio: ['pipe', 'pipe', 'pipe'],

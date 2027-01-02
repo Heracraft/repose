@@ -122,6 +122,7 @@ const (
 	CodeRate             = "rate"
 	CodeSpawnLimit       = "spawn_limit"
 	CodeAccessEscalation = "access_mode_escalation"
+	CodeForbidden        = "forbidden"
 	CodeBusy             = "busy"
 	CodeQueueFull        = "queue_full"
 	CodeAtDialog         = sample.CodeAtDialog
@@ -249,6 +250,8 @@ type Config struct {
 	WorkspaceSpawn func(ctx context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error)
 	// WorkspaceModels overrides Unix socket GET /internal/relay/models in tests (I-2813).
 	WorkspaceModels func(ctx context.Context) ([]AgentModelCatalog, error)
+	// WorkspaceManageSubagent overrides Unix socket POST /internal/relay/subagent/manage in tests (I-3050).
+	WorkspaceManageSubagent func(ctx context.Context, req WorkspaceManageSubagentRequest) (WorkspaceManageSubagentResponse, error)
 	// OnFeedEvent receives live relay feed events in-process (tests/observers).
 	OnFeedEvent func(ev RelayFeedEvent)
 	Log         *slog.Logger
@@ -1723,6 +1726,10 @@ func (r *Relay) Observe(window, proc, kind, summary string) {
 }
 
 func (r *Relay) observeAgent(a sample.RelayAgent, kind, summary string) {
+	r.observeAgentWithNotify(a, kind, summary, "")
+}
+
+func (r *Relay) observeAgentWithNotify(a sample.RelayAgent, kind, summary, notifyThreadID string) {
 	k := key(a)
 	now := r.now()
 	r.mu.Lock()
@@ -1773,12 +1780,24 @@ func (r *Relay) observeAgent(a sample.RelayAgent, kind, summary string) {
 		case KindQuestion:
 			ev = KindQuestion
 		}
+		notified := make(map[string]bool, len(r.subs[k])+1)
 		for _, s := range r.subs[k] {
+			notified[s.key] = true
 			r.postLocked(s.key, &Event{
 				Kind: ev, From: a.ID, FromName: label(a), ReplyTo: s.msgID,
 				Summary: truncate(summary, sample.SayTextCap/4), at: now,
 				fromAgent: a.Agent, fromThreadID: a.ThreadID, fromBranch: a.Branch, fromShort: name(a),
 			})
+		}
+		if notifyThreadID != "" {
+			nk := "ws:" + notifyThreadID
+			if nk != k && !notified[nk] {
+				r.postLocked(nk, &Event{
+					Kind: ev, From: a.ID, FromName: label(a),
+					Summary: truncate(summary, sample.SayTextCap/4), at: now,
+					fromAgent: a.Agent, fromThreadID: a.ThreadID, fromBranch: a.Branch, fromShort: name(a),
+				})
+			}
 		}
 		if kind == sample.KindCompleted || kind == sample.KindError {
 			delete(r.subs, k)

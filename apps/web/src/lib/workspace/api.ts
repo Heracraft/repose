@@ -44,6 +44,9 @@ import type {
 	AgentLogin,
 	AgentOption,
 	AgentRelayResponse,
+	AttentionBeat,
+	DeskResponse,
+	DeskView,
 	ApprovalDecisionRequest,
 	ApprovalDecisionResponse,
 	AsideQuestionRequest,
@@ -3154,6 +3157,62 @@ export async function getScripts(
 	}
 }
 
+// ---------- Attention and desks (docs/interfaces/workspace-attention.md) ----------
+
+async function gated<T>(
+	machine: string,
+	feature: DaemonFeature,
+	call: () => Promise<T>
+): Promise<T | null> {
+	if (!(await can(machine, feature))) return null;
+	try {
+		return await call();
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) {
+			daemonLacks(machine, feature);
+			return null;
+		}
+		throw err;
+	}
+}
+
+/** Tells a machine's daemon which of its threads are on your screen. False: it has no such route. */
+export async function putAttention(machine: string, beat: AttentionBeat): Promise<boolean> {
+	const res = await gated(machine, 'attention', () =>
+		machineRequest<{ ok: boolean }>(machine, `/machines/${enc(machine)}/attention`, {
+			method: 'PUT',
+			body: JSON.stringify(beat),
+			keepalive: true
+		})
+	);
+	return res !== null;
+}
+
+/** What you have beside a thread and what its agent put there. Null on a daemon without desks. */
+export async function getDesk(machine: string, threadId: string): Promise<DeskResponse | null> {
+	const res = await gated(machine, 'desk', () =>
+		machineRequest<DeskResponse>(machine, `/machines/${enc(machine)}/threads/${enc(threadId)}/desk`)
+	);
+	if (!res || !Array.isArray(res.items)) return null;
+	return res;
+}
+
+/** Tells the daemon what is open beside a thread, and which of the agent's items you opened. */
+export async function putDesk(
+	machine: string,
+	threadId: string,
+	body: DeskView & { client_id: string; seen_item_ids?: string[] }
+): Promise<DeskResponse | null> {
+	const res = await gated(machine, 'desk', () =>
+		machineRequest<DeskResponse>(machine, `/machines/${enc(machine)}/threads/${enc(threadId)}/desk`, {
+			method: 'PUT',
+			body: JSON.stringify(body)
+		})
+	);
+	if (!res || !Array.isArray(res.items)) return null;
+	return res;
+}
+
 /** Adds a script, or replaces the one with its id. */
 export async function saveScript(
 	machine: string,
@@ -3761,6 +3820,7 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'usage.updated',
 	'goal.updated',
 	'goal.removed',
+	'desk.updated',
 	'daemon.restarting',
 	'resync.required',
 	'relay.message',

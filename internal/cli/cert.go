@@ -206,7 +206,7 @@ func ensureCert(ctx context.Context, client *Client, params certParams, now func
 	}
 	_, knownErr := os.Stat(filepath.Join(sd, "known_hosts"))
 	if !params.Force && knownErr == nil && certUsableFor(existing, ids, now(), certReuseMargin) {
-		problem, err := writeSSHFiles(sd, params, gatewayFromKnownHosts(sd), "")
+		problem, err := writeSSHFilesWithLocal(ctx, sd, params, gatewayFromKnownHosts(sd), "", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -220,7 +220,7 @@ func ensureCert(ctx context.Context, client *Client, params certParams, now func
 		if errors.As(err, &apiErr) && apiErr.Code == "rate_limited" && knownErr == nil {
 			if existing != nil && time.Unix(int64(existing.ValidBefore), 0).After(now()) {
 				_, _ = fmt.Fprintf(os.Stderr, "warning: certificate rate limited; reusing the one on disk (%s left)\n", time.Unix(int64(existing.ValidBefore), 0).Sub(now()).Round(time.Minute))
-				problem, err := writeSSHFiles(sd, params, gatewayFromKnownHosts(sd), "")
+				problem, err := writeSSHFilesWithLocal(ctx, sd, params, gatewayFromKnownHosts(sd), "", nil)
 				if err != nil {
 					return nil, err
 				}
@@ -233,7 +233,7 @@ func ensureCert(ctx context.Context, client *Client, params certParams, now func
 	if err := writeFileAtomic(certPath, []byte(strings.TrimSpace(resp.Certificate)+"\n"), 0o600); err != nil {
 		return nil, err
 	}
-	problem, err := writeSSHFiles(sd, params, gatewayFrom(resp.Gateway.Host, resp.Gateway.Port), resp.Gateway.HostCAPub)
+	problem, err := writeSSHFilesWithLocal(ctx, sd, params, gatewayFrom(resp.Gateway.Host, resp.Gateway.Port), resp.Gateway.HostCAPub, resp.LocalHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -326,18 +326,24 @@ func exitAllMasters(ctx context.Context, sd string) {
 // ~/.ssh/config the CLI cannot or should not edit becomes the returned
 // problem text.
 func writeSSHFiles(sshDirPath string, params certParams, gw gatewayAddr, hostCAPub string) (string, error) {
+	return writeSSHFilesWithLocal(context.Background(), sshDirPath, params, gw, hostCAPub, nil)
+}
+
+func writeSSHFilesWithLocal(ctx context.Context, sshDirPath string, params certParams, gw gatewayAddr, hostCAPub string, localHosts map[string][]string) (string, error) {
 	if hostCAPub != "" {
-		known := fmt.Sprintf("@cert-authority %s,10.64.* %s\n", gw.knownHostsName(), strings.TrimSpace(hostCAPub))
+		known := fmt.Sprintf("@cert-authority %s,10.64.*,*.host.repose %s\n", gw.knownHostsName(), strings.TrimSpace(hostCAPub))
 		if err := writeFileAtomic(filepath.Join(sshDirPath, "known_hosts"), []byte(known), 0o600); err != nil {
 			return "", err
 		}
 	}
+	saveLocalHostsMeta(sshDirPath, params.Projects, localHosts)
+	routes := resolveLocalRoutes(ctx, sshDirPath, params.Projects, localHosts, hostCAPub, false)
 	mux := controlPlan{off: true} // Windows OpenSSH has no multiplexing
 	if goos() != "windows" {
 		home, _ := os.UserHomeDir()
 		mux = planControlPath(home)
 	}
-	cfg := renderSSHConfigWith(params.Projects, params.Handle, gw, sshPathPrefix(), mux)
+	cfg := renderSSHConfigWithRoutes(params.Projects, params.Handle, gw, sshPathPrefix(), mux, routes)
 	if err := writeFileAtomic(filepath.Join(sshDirPath, sshHostsName), []byte(cfg), 0o600); err != nil {
 		return "", err
 	}
@@ -356,7 +362,11 @@ func writeSSHFiles(sshDirPath string, params certParams, gw gatewayAddr, hostCAP
 		return "", nil
 	}
 	p := params.Projects[0]
-	if ok, got := aliasResolves(p.Slug, params.Handle, gw.Host); !ok {
+	wantHost := gw.Host
+	if lr, ok := routes[p.Slug]; ok {
+		wantHost = lr.HostName
+	}
+	if ok, got := aliasResolves(p.Slug, params.Handle, wantHost); !ok {
 		if includeErr != nil {
 			return includeProblemText(usc, includeErr), nil
 		}
@@ -499,6 +509,10 @@ func renderSSHConfig(projects []Project, handle string, gw gatewayAddr, prefix s
 // renderSSHConfigWith is renderSSHConfig with the sockets where mux
 // says (planControlPath, I-2042).
 func renderSSHConfigWith(projects []Project, handle string, gw gatewayAddr, prefix string, mux controlPlan) string {
+	return renderSSHConfigWithRoutes(projects, handle, gw, prefix, mux, nil)
+}
+
+func renderSSHConfigWithRoutes(projects []Project, handle string, gw gatewayAddr, prefix string, mux controlPlan, routes map[string]localRoute) string {
 	sorted := append([]Project(nil), projects...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Slug < sorted[j].Slug })
 
@@ -509,9 +523,16 @@ func renderSSHConfigWith(projects []Project, handle string, gw gatewayAddr, pref
 		// The id the certificate must carry for this host: `repose
 		// ssh-prepare` checks it without asking the api (I-281).
 		_, _ = fmt.Fprintf(&b, "  # project %s\n", p.ID)
-		_, _ = fmt.Fprintf(&b, "  HostName %s\n", gw.Host)
-		if gw.Port != defaultGatewayPort {
-			_, _ = fmt.Fprintf(&b, "  Port %d\n", gw.Port)
+		if lr, ok := routes[p.Slug]; ok {
+			_, _ = fmt.Fprintf(&b, "  HostName %s\n", lr.HostName)
+			_, _ = fmt.Fprintf(&b, "  Port %d\n", lr.Port)
+			_, _ = fmt.Fprintf(&b, "  HostKeyAlias %s\n", lr.HostKeyAlias)
+			b.WriteString("  ConnectTimeout 5\n")
+		} else {
+			_, _ = fmt.Fprintf(&b, "  HostName %s\n", gw.Host)
+			if gw.Port != defaultGatewayPort {
+				_, _ = fmt.Fprintf(&b, "  Port %d\n", gw.Port)
+			}
 		}
 		_, _ = fmt.Fprintf(&b, "  User %s.%s\n", p.Slug, handle)
 		// The CLI's own passphrase-less key and its certificate, and only

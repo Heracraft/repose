@@ -412,6 +412,237 @@ func TestS3BlobStoreMultipartLifecycleAndDelete(t *testing.T) {
 	}
 }
 
+func TestS3BlobStoreSSEPoliciesAndStaticCreds(t *testing.T) {
+	ctx := context.Background()
+	fs3 := newFakeS3Server(t)
+
+	newWithCfg := func(cfg S3Config) *S3BlobStore {
+		t.Helper()
+		awsCfg := aws.Config{
+			Region:      "us-east-1",
+			Credentials: credentials.NewStaticCredentialsProvider("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", ""),
+		}
+		client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(fs3.srv.URL)
+			o.UsePathStyle = true
+		})
+		st, err := NewS3BlobStoreWithClients(client, s3.NewPresignClient(client), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	cases := []struct {
+		name    string
+		store   *S3BlobStore
+		wantSSE string
+	}{
+		{
+			name:    "native_aws_s3_sends_aes256",
+			store:   newWithCfg(S3Config{Bucket: "b"}),
+			wantSSE: "AES256",
+		},
+		{
+			name:    "custom_endpoint_omits_sse_by_default",
+			store:   newWithCfg(S3Config{Bucket: "b", Endpoint: fs3.srv.URL}),
+			wantSSE: "",
+		},
+		{
+			name:    "custom_endpoint_force_sse_sends_aes256",
+			store:   newWithCfg(S3Config{Bucket: "b", Endpoint: fs3.srv.URL, ForceSSE: true}),
+			wantSSE: "AES256",
+		},
+		{
+			name:    "native_aws_s3_disable_sse_omits_sse",
+			store:   newWithCfg(S3Config{Bucket: "b", DisableSSE: true}),
+			wantSSE: "",
+		},
+		{
+			name:    "disable_sse_wins_over_force_sse",
+			store:   newWithCfg(S3Config{Bucket: "b", Endpoint: fs3.srv.URL, DisableSSE: true, ForceSSE: true}),
+			wantSSE: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "p/" + tc.name + ".img.zst"
+			initResp, err := tc.store.UploadInit(ctx, path, nil)
+			if err != nil {
+				t.Fatalf("UploadInit: %v", err)
+			}
+			fs3.mu.Lock()
+			up := fs3.uploads[initResp.UploadId]
+			fs3.mu.Unlock()
+			if up == nil {
+				t.Fatalf("upload %s not recorded", initResp.UploadId)
+			}
+			if up.sse != tc.wantSSE {
+				t.Fatalf("x-amz-server-side-encryption = %q, want %q", up.sse, tc.wantSSE)
+			}
+			if _, err := tc.store.UploadAbort(ctx, path, initResp.UploadId); err != nil {
+				t.Fatalf("UploadAbort: %v", err)
+			}
+		})
+	}
+
+	// Verify NewS3BlobStoreWithStaticCreds uses static credentials + custom httpClient
+	// and omits SSE on custom endpoints by default.
+	var customClientUsed bool
+	customClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			customClientUsed = true
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}
+	staticStore, err := NewS3BlobStoreWithStaticCreds(ctx, S3Config{
+		Bucket:   "byo-bucket",
+		Region:   "auto",
+		Endpoint: fs3.srv.URL,
+	}, "TESTACCESSKEY", "TESTSECRETKEY", customClient)
+	if err != nil {
+		t.Fatalf("NewS3BlobStoreWithStaticCreds: %v", err)
+	}
+	initResp, err := staticStore.UploadInit(ctx, "p/static.img.zst", nil)
+	if err != nil {
+		t.Fatalf("static UploadInit: %v", err)
+	}
+	if !customClientUsed {
+		t.Fatal("expected custom httpClient to be used")
+	}
+	fs3.mu.Lock()
+	up := fs3.uploads[initResp.UploadId]
+	fs3.mu.Unlock()
+	if up == nil || up.sse != "" {
+		t.Fatalf("static custom endpoint SSE = %q, want empty", up.sse)
+	}
+	if _, err := staticStore.UploadAbort(ctx, "p/static.img.zst", initResp.UploadId); err != nil {
+		t.Fatalf("static UploadAbort: %v", err)
+	}
+
+	// Empty creds rejected.
+	if _, err := NewS3BlobStoreWithStaticCreds(ctx, S3Config{Bucket: "b"}, "", "sec", nil); err == nil {
+		t.Fatal("expected error for empty access key")
+	}
+	if _, err := NewS3BlobStoreWithStaticCreds(ctx, S3Config{Bucket: "b"}, "ak", "", nil); err == nil {
+		t.Fatal("expected error for empty secret key")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestS3BlobStorePrefixAppliedToAllOperations(t *testing.T) {
+	ctx := context.Background()
+	fs3 := newFakeS3Server(t)
+
+	st, err := NewS3BlobStoreWithStaticCreds(ctx, S3Config{
+		Bucket:   "byo-bucket",
+		Region:   "us-east-1",
+		Endpoint: fs3.srv.URL,
+		Prefix:   "/tenant-a/snapshots/",
+	}, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", nil)
+	if err != nil {
+		t.Fatalf("NewS3BlobStoreWithStaticCreds: %v", err)
+	}
+
+	relPath := "01900000-0000-7000-8000-000000000001/packs/01900000000070008000000000000099.pack"
+	wantKey := "tenant-a/snapshots/" + relPath
+
+	// UploadInit + UploadParts
+	initResp, err := st.UploadInit(ctx, relPath, map[string]string{"kind": "pack"})
+	if err != nil {
+		t.Fatalf("UploadInit: %v", err)
+	}
+	if !strings.Contains(initResp.PartUrls[0].Url, "/byo-bucket/"+wantKey) {
+		t.Fatalf("init part url missing prefix: %s", initResp.PartUrls[0].Url)
+	}
+	partsResp, err := st.UploadParts(ctx, relPath, initResp.UploadId, 2, 1)
+	if err != nil {
+		t.Fatalf("UploadParts: %v", err)
+	}
+	if !strings.Contains(partsResp.PartUrls[0].Url, "/byo-bucket/"+wantKey) {
+		t.Fatalf("parts url missing prefix: %s", partsResp.PartUrls[0].Url)
+	}
+
+	// Upload part 1 & complete
+	payload := []byte("prefixed-pack-data")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, initResp.PartUrls[0].Url, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("PUT part 1: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT part 1 status = %d", resp.StatusCode)
+	}
+	if _, err := st.UploadComplete(ctx, relPath, initResp.UploadId, []*hostdv1.CompletedPart{{PartNumber: 1, Etag: resp.Header.Get("ETag")}}); err != nil {
+		t.Fatalf("UploadComplete: %v", err)
+	}
+
+	// Confirm object stored under prefixed key only (never unprefixed).
+	fs3.mu.Lock()
+	_, hasPrefixed := fs3.objects[wantKey]
+	_, hasRaw := fs3.objects[relPath]
+	fs3.mu.Unlock()
+	if !hasPrefixed || hasRaw {
+		t.Fatalf("objects prefixed=%v raw=%v, want true/false", hasPrefixed, hasRaw)
+	}
+
+	// Stat
+	stat, err := st.Stat(ctx, relPath)
+	if err != nil || !stat.Exists || stat.SizeBytes != int64(len(payload)) {
+		t.Fatalf("Stat = %+v %v", stat, err)
+	}
+
+	// PresignDownload
+	dlURL, _, _, err := st.PresignDownload(ctx, relPath, "")
+	if err != nil {
+		t.Fatalf("PresignDownload: %v", err)
+	}
+	if !strings.Contains(dlURL, "/byo-bucket/"+wantKey) {
+		t.Fatalf("download url missing prefix: %s", dlURL)
+	}
+	getResp, err := http.Get(dlURL)
+	if err != nil {
+		t.Fatalf("GET download url: %v", err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded %q, want %q", got, payload)
+	}
+
+	// Delete
+	if err := st.Delete(ctx, relPath); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	statAfter, err := st.Stat(ctx, relPath)
+	if err != nil || statAfter.Exists {
+		t.Fatalf("Stat after delete = %+v %v, want missing", statAfter, err)
+	}
+
+	// UploadAbort with prefix
+	abInit, err := st.UploadInit(ctx, relPath, nil)
+	if err != nil {
+		t.Fatalf("UploadInit for abort: %v", err)
+	}
+	if _, err := st.UploadAbort(ctx, relPath, abInit.UploadId); err != nil {
+		t.Fatalf("UploadAbort: %v", err)
+	}
+	fs3.mu.Lock()
+	aborted := fs3.aborted[abInit.UploadId]
+	fs3.mu.Unlock()
+	if !aborted {
+		t.Fatal("expected prefixed upload to be aborted")
+	}
+}
+
 type fakeAzureCred struct{}
 
 func (fakeAzureCred) GetToken(_ context.Context, _ policy.TokenRequestOptions) (azcore.AccessToken, error) {

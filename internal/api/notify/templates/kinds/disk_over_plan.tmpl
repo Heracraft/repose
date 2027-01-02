@@ -1,4 +1,7 @@
+{{define "preheader"}}{{if and (.P.Has "held_gb") (.P.Has "limit_gb")}}{{.P.GB "held_gb"}} used of {{.P.GB "limit_gb"}} on {{.P.Plan "plan"}}.{{else}}Your projects exceed your plan's disk limit.{{end}}{{end}}
 {{define "heading"}}Your projects hold more than your plan's disk{{end}}
-{{define "body"}}Your projects hold {{if .P.Has "held_gb"}}{{.P.GB "held_gb"}}{{else}}more{{end}} and {{.P.Plan "plan"}} has {{if .P.Has "limit_gb"}}{{.P.GB "limit_gb"}}{{else}}less{{end}} of disk. Your machines keep running and starting. Creating and restoring projects, and growing a disk, are refused until they hold less.{{end}}
-{{define "link_label"}}Your plan{{end}}
+{{define "body"}}Your projects hold {{if .P.Has "held_gb"}}{{.P.GB "held_gb"}}{{else}}more{{end}}, and {{.P.Plan "plan"}} includes {{if .P.Has "limit_gb"}}{{.P.GB "limit_gb"}}{{else}}less{{end}} of disk. Your machines keep running and starting, and you can create projects, restore snapshots, or grow disks again once you free space or upgrade.{{end}}
+{{define "link_label"}}Upgrade your plan{{end}}
 {{define "link_url"}}{{.Billing}}{{end}}
+{{define "quiet_label"}}Open Workspace{{end}}
+{{define "quiet_url"}}{{.Workspace}}{{end}}

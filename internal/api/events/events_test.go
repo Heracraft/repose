@@ -1399,3 +1399,127 @@ func TestABlockedMachineIsToldOnceADay(t *testing.T) {
 		t.Fatalf("a day later: told %d times", n)
 	}
 }
+
+func TestSnapshotDoneIncrementalAndUnchanged(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pid, gid, hid := seedOn(t, pool)
+	p, err := store.GetProject(ctx, pool, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	// 1. Unchanged=true does not insert a snapshot row.
+	if !ing.OnEvent(ctx, hid, &hostdv1.Event{
+		EventId: "snap-unchanged",
+		Ts:      now.Unix(),
+		Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{
+			GuestId:   gid.String(),
+			Unchanged: true,
+		}},
+	}) {
+		t.Fatal("unchanged snapshot_done not acked")
+	}
+	snaps, err := store.ListSnapshots(ctx, pool, pid)
+	if err != nil || len(snaps) != 0 {
+		t.Fatalf("after unchanged snapshot_done: snaps=%v err=%v", snaps, err)
+	}
+	pAfter, err := store.GetProject(ctx, pool, pid)
+	if err != nil || pAfter.LastSnapshotCheckAt == nil {
+		t.Fatalf("expected last_snapshot_check_at after unchanged snapshot_done: %+v err=%v", pAfter, err)
+	}
+
+	// 2. Chunked snapshot persists format, uploaded_bytes, valid packs, and skips foreign pack paths.
+	blob := p.UserID.String() + "/" + pid.String() + "/2026-12-17T12-00-00Z.img.zst"
+	goodPack := p.UserID.String() + "/" + pid.String() + "/packs/01900000000070008000000000000011.pack"
+	foreignPack := store.NewID().String() + "/" + store.NewID().String() + "/packs/01900000000070008000000000000022.pack"
+	if !ing.OnEvent(ctx, hid, &hostdv1.Event{
+		EventId: "snap-chunked",
+		Ts:      now.Unix(),
+		Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{
+			GuestId:       gid.String(),
+			BlobPath:      blob,
+			Bytes:         1024,
+			Sha256:        "abc123",
+			Format:        "chunked-v1",
+			UploadedBytes: 65536,
+			Packs: []*hostdv1.SnapshotPackInfo{
+				{BlobPath: goodPack, Bytes: 65536, Sha256: "packsha1"},
+				{BlobPath: foreignPack, Bytes: 999, Sha256: "evilsha"},
+			},
+		}},
+	}) {
+		t.Fatal("chunked snapshot_done not acked")
+	}
+	snaps, err = store.ListSnapshots(ctx, pool, pid)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("snaps=%v err=%v", snaps, err)
+	}
+	if snaps[0].Format != "chunked-v1" || snaps[0].UploadedBytes == nil || *snaps[0].UploadedBytes != 65536 {
+		t.Fatalf("snapshot format=%q uploaded=%v, want chunked-v1 / 65536", snaps[0].Format, snaps[0].UploadedBytes)
+	}
+	var refCount int
+	if err := pool.QueryRow(ctx, `select count(*) from snapshot_pack_refs r join snapshot_packs pk on pk.id = r.pack_id where r.snapshot_id = $1 and pk.blob_path = $2 and pk.bytes = 65536 and pk.sha256 = 'packsha1'`, snaps[0].ID, goodPack).Scan(&refCount); err != nil || refCount != 1 {
+		t.Fatalf("good pack refCount=%d err=%v, want 1", refCount, err)
+	}
+	var foreignCount int
+	if err := pool.QueryRow(ctx, `select count(*) from snapshot_packs where blob_path = $1`, foreignPack).Scan(&foreignCount); err != nil || foreignCount != 0 {
+		t.Fatalf("foreign pack must not be persisted: count=%d err=%v", foreignCount, err)
+	}
+}
+
+func TestSnapshotDoneBYOStore(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pid, gid, hid := seedOn(t, pool)
+	now := time.Now()
+	p, err := store.GetProject(ctx, pool, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeID := store.NewID()
+	if _, err := pool.Exec(ctx, `insert into snapshot_stores (id, account_id, bucket, region, access_key_ciphertext, secret_key_ciphertext, wrapped_dek, dek_version, access_key_hint)
+		values ($1, $2, 'ev-bkt', 'us-east-1', '\x01', '\x02', '\x03', 'v1', '...ABCD')`, storeID, p.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "update hosts set owner_account_id = $1, snapshot_store_id = $2 where id = $3", p.UserID, storeID, hid); err != nil {
+		t.Fatal(err)
+	}
+	blob := p.UserID.String() + "/" + pid.String() + "/2027-01-01T12-00-00Z.img.zst"
+	pack := p.UserID.String() + "/" + pid.String() + "/packs/01900000000070008000000000000033.pack"
+	if !ing.OnEvent(ctx, hid, &hostdv1.Event{
+		EventId: "snap-byo",
+		Ts:      now.Unix(),
+		Ev: &hostdv1.Event_SnapshotDone{SnapshotDone: &hostdv1.SnapshotDone{
+			GuestId:       gid.String(),
+			BlobPath:      blob,
+			Bytes:         2048,
+			Sha256:        "byosha",
+			Format:        "chunked-v1",
+			UploadedBytes: 4096,
+			Packs: []*hostdv1.SnapshotPackInfo{
+				{BlobPath: pack, Bytes: 4096, Sha256: "packbyosha"},
+			},
+		}},
+	}) {
+		t.Fatal("byo snapshot_done not acked")
+	}
+	snaps, err := store.ListSnapshots(ctx, pool, pid)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("snaps=%v err=%v", snaps, err)
+	}
+	if snaps[0].SnapshotStoreID == nil || *snaps[0].SnapshotStoreID != storeID || snaps[0].StorageBackend == nil || *snaps[0].StorageBackend != "byo_s3" {
+		t.Fatalf("snapshot byo metadata = (store=%v backend=%v), want (%s, byo_s3)", snaps[0].SnapshotStoreID, snaps[0].StorageBackend, storeID)
+	}
+	var packStore *uuid.UUID
+	var packBackend *string
+	if err := pool.QueryRow(ctx, "select snapshot_store_id, storage_backend from snapshot_packs where blob_path = $1", pack).Scan(&packStore, &packBackend); err != nil {
+		t.Fatal(err)
+	}
+	if packStore == nil || *packStore != storeID || packBackend == nil || *packBackend != "byo_s3" {
+		t.Fatalf("pack byo metadata = (store=%v backend=%v), want (%s, byo_s3)", packStore, packBackend, storeID)
+	}
+}

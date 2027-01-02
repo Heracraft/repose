@@ -34,7 +34,11 @@
 		setHostFreeze,
 		setHostVoice,
 		setHostUpdateHold,
-		clearHostUpdateHold
+		clearHostUpdateHold,
+		getHostStorage,
+		putHostStorage,
+		testHostStorage,
+		deleteHostStorage
 	} from '$lib/api/client';
 	import { toastApiError } from '$lib/api/toast';
 	import { ApiError, errorText } from '$lib/api/errors';
@@ -47,7 +51,7 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { focusAfterRender } from '$lib/focus';
 	import { tabStopWhenScrolls } from '$lib/scroller';
-	import type { OwnedHost, HostState } from '$lib/api/types';
+	import type { OwnedHost, HostState, HostStorage } from '$lib/api/types';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { notAnsweringSince } from '$lib/answering';
 	import { restTier } from '$lib/frozen';
@@ -97,6 +101,24 @@
 	let resuming = $state<string | undefined>(undefined);
 	/** Offline notices after setting or clearing a hold, until cleared or reloaded. */
 	let holdNotice = $state<Record<string, string>>({});
+
+	// Account-wide BYO S3 snapshot storage for owned hosts (I-3048).
+	let storage = $state<HostStorage | undefined>(undefined);
+	let storageOpen = $state(false);
+	let storageBucket = $state('');
+	let storageRegion = $state('');
+	let storageEndpoint = $state('');
+	let storagePrefix = $state('');
+	let storageAccessKey = $state('');
+	let storageSecretKey = $state('');
+	let storageDisableSSE = $state(false);
+	let storageSaving = $state(false);
+	let storageError = $state<string | undefined>(undefined);
+	let storageTesting = $state(false);
+	let storageTestResult = $state<{ ok: boolean; text: string } | undefined>(undefined);
+	let storageConfirmRemove = $state(false);
+	let storageRemoving = $state(false);
+	let storageRemoveError = $state<string | undefined>(undefined);
 
 	const HOLD_PRESETS = [
 		[24, '24 hours'],
@@ -201,8 +223,20 @@
 		}
 	}
 
+	async function loadStorage(opts: { quiet?: boolean } = {}) {
+		try {
+			storage = await getHostStorage({ passive: true });
+		} catch (err) {
+			if (!opts.quiet && storage === undefined) {
+				storage = { configured: false };
+			}
+			void err;
+		}
+	}
+
 	onMount(() => {
 		void load();
+		void loadStorage();
 	});
 
 	/** When the hosts and their machines were last read again in passing. */
@@ -289,6 +323,117 @@
 		} finally {
 			saving = false;
 		}
+	}
+
+	function openStorage() {
+		storageBucket = storage?.bucket ?? '';
+		storageRegion = storage?.region ?? '';
+		storageEndpoint = storage?.endpoint ?? '';
+		storagePrefix = storage?.prefix ?? '';
+		storageAccessKey = '';
+		storageSecretKey = '';
+		storageDisableSSE = storage?.disable_sse ?? false;
+		storageError = undefined;
+		storageOpen = true;
+	}
+
+	function closeStorage() {
+		storageOpen = false;
+		storageError = undefined;
+		void focusAfterRender('host-storage-open');
+	}
+
+	async function onSaveStorage() {
+		if (storageSaving) return;
+		const bucket = storageBucket.trim();
+		const region = storageRegion.trim();
+		const endpoint = storageEndpoint.trim();
+		const prefix = storagePrefix.trim();
+		const access_key_id = storageAccessKey.trim();
+		const secret_access_key = storageSecretKey.trim();
+		if (!bucket) {
+			storageError = 'Enter a bucket name.';
+			return;
+		}
+		if (!region) {
+			storageError = 'Enter a region.';
+			return;
+		}
+		if (!storage?.configured && (!access_key_id || !secret_access_key)) {
+			storageError = 'Enter your access key ID and secret access key.';
+			return;
+		}
+		storageSaving = true;
+		storageError = undefined;
+		try {
+			storage = await putHostStorage({
+				bucket,
+				region,
+				endpoint: endpoint || undefined,
+				prefix: prefix || undefined,
+				access_key_id,
+				secret_access_key,
+				disable_sse: storageDisableSSE
+			});
+			storageTestResult = undefined;
+			storageOpen = false;
+			void load({ quiet: true });
+			void focusAfterRender('host-storage-open');
+		} catch (err) {
+			storageError = withPeriod(errorText(err, 'Could not save snapshot storage.'));
+		} finally {
+			storageSaving = false;
+		}
+	}
+
+	async function onTestStorage() {
+		if (storageTesting) return;
+		storageTesting = true;
+		storageTestResult = undefined;
+		try {
+			await testHostStorage();
+			storageTestResult = { ok: true, text: 'Bucket check passed.' };
+		} catch (err) {
+			storageTestResult = {
+				ok: false,
+				text: withPeriod(errorText(err, 'Bucket check failed.'))
+			};
+		} finally {
+			storageTesting = false;
+		}
+	}
+
+	function openStorageRemove() {
+		storageRemoveError = undefined;
+		storageConfirmRemove = true;
+	}
+
+	function closeStorageRemove() {
+		storageConfirmRemove = false;
+		storageRemoveError = undefined;
+		void focusAfterRender('host-storage-remove');
+	}
+
+	async function onRemoveStorage() {
+		if (storageRemoving) return;
+		storageRemoving = true;
+		storageRemoveError = undefined;
+		try {
+			storage = await deleteHostStorage();
+			storageTestResult = undefined;
+			storageConfirmRemove = false;
+			void load({ quiet: true });
+			void focusAfterRender('host-storage-open');
+		} catch (err) {
+			storageRemoveError = withPeriod(errorText(err, 'Could not remove snapshot storage.'));
+		} finally {
+			storageRemoving = false;
+		}
+	}
+
+	function storageSummary(s: HostStorage): string {
+		const parts = [s.bucket, s.region, s.endpoint, s.prefix, s.access_key_hint].filter(Boolean);
+		return parts.join(' · ');
 	}
 
 	function openRestart(id: string) {
@@ -1100,6 +1245,74 @@
 				</table>
 			</div>
 		{/if}
+		{#if hosts && (live.length > 0 || storage?.configured)}
+			<div class="storage-row" data-testid="host-storage-row">
+				<div class="storage-copy">
+					<h3 class="storage-title">Off-host snapshot storage</h3>
+					{#if storage?.configured}
+						<p class="storage-meta" data-testid="host-storage-summary">
+							{storageSummary(storage)}
+						</p>
+					{:else}
+						<p class="storage-meta" data-testid="host-storage-summary">
+							Snapshots stay on each host's disk.
+						</p>
+					{/if}
+					{#if storageTestResult}
+						<div
+							class="hk-banner storage-banner {storageTestResult.ok
+								? 'hk-banner--ok'
+								: 'hk-banner--err'}"
+							role={storageTestResult.ok ? 'status' : 'alert'}
+							data-testid="host-storage-test-result"
+						>
+							<p>{storageTestResult.text}</p>
+						</div>
+					{/if}
+				</div>
+				<div class="storage-actions">
+					{#if storage?.configured}
+						<button
+							type="button"
+							id="host-storage-test"
+							class="hk-btn-ghost hk-btn-sm"
+							disabled={storageTesting}
+							onclick={onTestStorage}
+						>
+							{storageTesting ? 'Testing…' : 'Test'}
+						</button>
+						<button
+							type="button"
+							id="host-storage-open"
+							class="hk-btn-ghost hk-btn-sm"
+							aria-haspopup="dialog"
+							onclick={openStorage}
+						>
+							Edit…
+						</button>
+						<button
+							type="button"
+							id="host-storage-remove"
+							class="hk-btn-ghost hk-btn-sm"
+							aria-haspopup="dialog"
+							onclick={openStorageRemove}
+						>
+							Remove…
+						</button>
+					{:else}
+						<button
+							type="button"
+							id="host-storage-open"
+							class="hk-btn-ghost hk-btn-sm"
+							aria-haspopup="dialog"
+							onclick={openStorage}
+						>
+							Configure…
+						</button>
+					{/if}
+				</div>
+			</div>
+		{/if}
 	</LoadState>
 </section>
 
@@ -1369,6 +1582,133 @@
 	</Dialog>
 {/if}
 
+<Dialog
+	bind:open={storageOpen}
+	title={storage?.configured ? 'Edit snapshot storage' : 'Configure snapshot storage'}
+	description="Store snapshots from your own hosts in an S3-compatible bucket so they survive a dead host."
+	size="lg"
+	onsubmit={onSaveStorage}
+	submitLabel="Save"
+	busy={storageSaving}
+	busyLabel="Saving…"
+	testid="host-storage-dialog"
+	onclose={closeStorage}
+>
+	<div class="hk-fields">
+		<div class="storage-pair">
+			<div class="h-field">
+				<label for="hs-bucket" class="hk-field-label">Bucket</label>
+				<input
+					id="hs-bucket"
+					class="hk-input"
+					bind:value={storageBucket}
+					autocomplete="off"
+					spellcheck="false"
+					placeholder="my-repose-snapshots"
+					data-autofocus
+				/>
+			</div>
+			<div class="h-field">
+				<label for="hs-region" class="hk-field-label">Region</label>
+				<input
+					id="hs-region"
+					class="hk-input"
+					bind:value={storageRegion}
+					autocomplete="off"
+					spellcheck="false"
+					placeholder="us-east-1"
+				/>
+			</div>
+		</div>
+		<div class="storage-pair">
+			<div class="h-field">
+				<label for="hs-endpoint" class="hk-field-label">Endpoint (optional, for R2, B2 or MinIO)</label>
+				<input
+					id="hs-endpoint"
+					class="hk-input"
+					bind:value={storageEndpoint}
+					autocomplete="off"
+					spellcheck="false"
+					placeholder="https://account.r2.cloudflarestorage.com"
+				/>
+			</div>
+			<div class="h-field">
+				<label for="hs-prefix" class="hk-field-label">Prefix (optional)</label>
+				<input
+					id="hs-prefix"
+					class="hk-input"
+					bind:value={storagePrefix}
+					autocomplete="off"
+					spellcheck="false"
+					placeholder="repose/"
+				/>
+			</div>
+		</div>
+		<div class="storage-pair">
+			<div class="h-field">
+				<label for="hs-access-key" class="hk-field-label">
+					{storage?.configured ? 'Access key ID (optional)' : 'Access key ID'}
+				</label>
+				<input
+					id="hs-access-key"
+					class="hk-input"
+					bind:value={storageAccessKey}
+					autocomplete="off"
+					spellcheck="false"
+					placeholder={storage?.access_key_hint ?? 'AKIA...'}
+				/>
+			</div>
+			<div class="h-field">
+				<label for="hs-secret-key" class="hk-field-label">
+					{storage?.configured
+						? 'Secret access key (blank keeps existing)'
+						: 'Secret access key'}
+				</label>
+				<input
+					id="hs-secret-key"
+					type="password"
+					class="hk-input"
+					bind:value={storageSecretKey}
+					autocomplete="new-password"
+					spellcheck="false"
+				/>
+			</div>
+		</div>
+		<label class="hk-check">
+			<input id="hs-disable-sse" type="checkbox" bind:checked={storageDisableSSE} />
+			<span>Skip server-side encryption header (for R2/MinIO)</span>
+		</label>
+		{#if storageError}
+			<p class="hk-field-error dlg-error" role="alert" data-testid="host-storage-error">
+				{storageError}
+			</p>
+		{/if}
+	</div>
+</Dialog>
+
+{#if storageConfirmRemove}
+	<ConfirmDialog
+		open={storageConfirmRemove}
+		title="Remove off-host snapshot storage?"
+		description="Your existing snapshots stay in your bucket. New snapshots on your hosts stay on their disks."
+		confirmLabel="Remove"
+		cancelLabel="Cancel"
+		tone="danger"
+		busy={storageRemoving}
+		busyLabel="Removing…"
+		testid="confirm-remove-host-storage"
+		onconfirm={onRemoveStorage}
+		onclose={closeStorageRemove}
+		children={storageRemoveError ? storageRemoveErrorLine : undefined}
+	/>
+{/if}
+
+{#snippet storageRemoveErrorLine()}
+	<p class="hk-field-error dlg-error" role="alert" data-testid="host-storage-remove-error">
+		{storageRemoveError}
+	</p>
+{/snippet}
+
 <style>
 	/* The first-run page: one sentence on what a host can be, then the command. */
 	.empty-copy {
@@ -1548,5 +1888,56 @@
 	}
 	.low-mem {
 		color: var(--hk-warn);
+	}
+	.storage-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		justify-content: space-between;
+		gap: var(--hk-s3) var(--hk-s4);
+		margin-top: var(--hk-s5);
+		padding-top: var(--hk-s4);
+		border-top: 1px solid var(--hk-hairline);
+	}
+	.storage-copy {
+		min-width: 0;
+		flex: 1 1 18rem;
+	}
+	.storage-title {
+		margin: 0;
+		font-family: var(--hk-font-sans);
+		font-size: 0.875rem;
+		font-weight: 500;
+		line-height: 1.25rem;
+		color: var(--hk-text);
+	}
+	.storage-meta {
+		margin: 0.25rem 0 0;
+		font-size: 0.8125rem;
+		line-height: 1.25rem;
+		color: var(--hk-text-2);
+		overflow-wrap: anywhere;
+	}
+	.storage-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--hk-s2);
+	}
+	.storage-pair {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: var(--hk-s3);
+	}
+	@media (max-width: 639.98px) {
+		.storage-actions {
+			margin-inline-start: -0.5rem;
+		}
+		.storage-pair {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
+	.storage-banner {
+		margin-top: var(--hk-s3);
 	}
 </style>

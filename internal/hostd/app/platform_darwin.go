@@ -20,6 +20,7 @@ import (
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/hostd/apfsvol"
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/guest"
 	"github.com/heracraft/repose/internal/hostd/hostinfo"
@@ -61,6 +62,13 @@ func platformFor(o Options) platform {
 				RestoreTimeout: o.Park.RestoreTimeout,
 			}
 			return cfg, vzpark.Deps()
+		},
+		units: func(r shell.Runner) basedisk.Units {
+			dom := ""
+			if os.Getuid() != 0 {
+				dom = "gui/" + strconv.Itoa(u.uid)
+			}
+			return &launchd.Daemon{R: r, Dir: m.LaunchdDir, Domain: dom}
 		},
 		adapt: func(ctx context.Context, r shell.Runner, log *slog.Logger, cfg *guest.Config, d *guest.Deps) error {
 			return adaptMac(ctx, o, m, u, r, log, cfg, d)
@@ -421,7 +429,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 	// false makes every rest a pause.
 	if m.RestBySave {
 		d.RestBySave = func(ctx context.Context, id string) bool {
-			return ld.Domain(ctx, guest.GuestUnit(id)) == "gui" && session(ctx).Unlocked()
+			return !basedisk.OnNBD(filepath.Join(cfg.GuestsDir, id)) && ld.Domain(ctx, guest.GuestUnit(id)) == "gui" && session(ctx).Unlocked()
 		}
 		// Two steps (I-1682): a pause first, the save after
 		// --mac-rest-save-after, or at once when macOS is short.

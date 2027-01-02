@@ -528,7 +528,11 @@ func SwapCurrent(p Paths, dir string) error {
 	if err := os.Symlink(filepath.Join("versions", dir), tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p.Current())
+	if err := os.Rename(tmp, p.Current()); err != nil {
+		return err
+	}
+	AllowFirewall(filepath.Join(p.Version(dir), "hostd"))
+	return nil
 }
 
 func (u *Updater) restartHostd(ctx context.Context) error {

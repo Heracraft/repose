@@ -666,6 +666,7 @@ var rewrapTables = []rewrapTable{
 	{name: "slack_installs", pkCol: "user_id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
 	{name: "connector_children", pkCol: "id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
 	{name: "connectors", pkCol: "id", wrappedCol: "github_dek_wrapped", verCol: "github_kv_key_version"},
+	{name: "snapshot_stores", pkCol: "id", wrappedCol: "wrapped_dek", verCol: "dek_version"},
 }
 
 // TableRewrapCount reports how many non-null DEK rows in a table still carry a

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,13 +48,14 @@ func run(args []string) int {
 		socketPath    string
 		listenAddr    string
 		addrAlias     string
-		workspaceURL  string
-		localDir      string
-		apiURL        string
-		printEndpoint bool
-		parentPID     int
-		parentStdin   bool
-		showVersion   bool
+		workspaceURL   string
+		localDir       string
+		apiURL         string
+		allowedOrigins string
+		printEndpoint  bool
+		parentPID      int
+		parentStdin    bool
+		showVersion    bool
 	)
 
 	fs.StringVar(&mode, "mode", "auto", `operating mode: "auto", "cloud", "local", or "demo"`)
@@ -63,6 +65,7 @@ func run(args []string) int {
 	fs.StringVar(&workspaceURL, "workspace-url", "", `upstream repose-workspace base URL (local mode)`)
 	fs.StringVar(&localDir, "local-dir", "", `local repository directory for embedded workspace server (local mode)`)
 	fs.StringVar(&apiURL, "api-url", "", `control-plane API base URL override`)
+	fs.StringVar(&allowedOrigins, "allowed-origin", "", `comma-separated extra loopback dev renderer origins allowed for CORS`)
 	fs.BoolVar(&printEndpoint, "print-endpoint", false, `write one JSON discovery line to stdout once listeners are bound`)
 	fs.IntVar(&parentPID, "parent-pid", 0, `exit cleanly if parent PID disappears`)
 	fs.BoolVar(&parentStdin, "parent-stdin", false, `exit cleanly when stdin pipe closes (zero-wakeup parent lifecycle tracking)`)
@@ -84,17 +87,29 @@ func run(args []string) int {
 		effectiveListen = "127.0.0.1:0"
 	}
 
+	rawOrigins := allowedOrigins
+	if rawOrigins == "" {
+		rawOrigins = os.Getenv("REPOSE_DESKTOPD_ALLOWED_ORIGINS")
+	}
+	var parsedOrigins []string
+	for _, part := range strings.Split(rawOrigins, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			parsedOrigins = append(parsedOrigins, trimmed)
+		}
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	srv, err := desktopd.NewServer(desktopd.Config{
-		Mode:         mode,
-		SocketPath:   socketPath,
-		ListenAddr:   effectiveListen,
-		WorkspaceURL: workspaceURL,
-		LocalDir:     localDir,
-		APIURL:       apiURL,
-		Version:      version,
-		Logger:       logger,
+		Mode:           mode,
+		SocketPath:     socketPath,
+		ListenAddr:     effectiveListen,
+		WorkspaceURL:   workspaceURL,
+		LocalDir:       localDir,
+		APIURL:         apiURL,
+		AllowedOrigins: parsedOrigins,
+		Version:        version,
+		Logger:         logger,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "repose-desktopd: %v\n", err)

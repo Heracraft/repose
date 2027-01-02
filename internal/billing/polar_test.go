@@ -144,3 +144,30 @@ func TestPolarSendOverage(t *testing.T) {
 		t.Fatalf("events: %v", evs)
 	}
 }
+
+func TestPolarErrorOmitsDetailFromErrorString(t *testing.T) {
+	const buyerEmail = "alice.secret@example.com"
+	pe := &billing.PolarError{
+		Status: 422,
+		Type:   "validation_error",
+		Detail: "body.customer_email: invalid address " + buyerEmail,
+	}
+	got := pe.Error()
+	if strings.Contains(got, buyerEmail) || strings.Contains(got, "customer_email") {
+		t.Fatalf("PolarError.Error() leaked Detail: %q", got)
+	}
+	if got != "polar: validation_error (HTTP 422)" {
+		t.Fatalf("PolarError.Error() = %q, want %q", got, "polar: validation_error (HTTP 422)")
+	}
+
+	// An unexpected upstream error type carrying an email or whitespace is also
+	// stripped so only the bounded HTTP status remains.
+	weird := &billing.PolarError{
+		Status: 400,
+		Type:   "bad customer " + buyerEmail,
+		Detail: "refused for " + buyerEmail,
+	}
+	if s := weird.Error(); strings.Contains(s, buyerEmail) || s != "polar: HTTP 400" {
+		t.Fatalf("unsafe PolarError.Type leaked: %q", s)
+	}
+}

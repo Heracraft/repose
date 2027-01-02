@@ -27,8 +27,9 @@ type Host struct {
 	// said, then what the host says it runs once it registers (I-1746).
 	// Arch is its machine architecture (`aarch64`, `x86_64`), empty until
 	// it registers.
-	Provider string `json:"provider,omitempty"`
-	Arch     string `json:"arch,omitempty"`
+	Provider   string   `json:"provider,omitempty"`
+	Arch       string   `json:"arch,omitempty"`
+	LocalAddrs []string `json:"local_addrs,omitempty"`
 	// MemBytes, VCPUs and Cores are the hardware as of the host's last
 	// hostd start (I-1746); 0 before it registers.
 	MemBytes int64 `json:"mem_bytes"`
@@ -54,6 +55,9 @@ type Host struct {
 	// Snapshots counts the snapshots kept on its disk, which removing it
 	// deletes (DECISIONS I-1542); 0 from an api older than that.
 	Snapshots int `json:"snapshots,omitempty"`
+	// HasRemoteStorage is true when the account configured BYO S3 off-host
+	// snapshot storage (DECISIONS I-3048).
+	HasRemoteStorage bool `json:"has_remote_storage,omitempty"`
 	// HostdVersion, LastUpdate and UpdateHoldUntil are the host's hostd,
 	// its last update and the owner's hold (DECISIONS I-2065, I-2066).
 	HostdVersion    string      `json:"hostd_version,omitempty"`
@@ -154,4 +158,64 @@ func (c *Client) DeleteHostForce(ctx context.Context, id string, force bool) err
 		path += "?force=true"
 	}
 	return c.delete(ctx, path, nil)
+}
+
+// HostStorage is GET/PUT/DELETE /hosts/storage (DECISIONS I-3048).
+type HostStorage struct {
+	Configured    bool       `json:"configured"`
+	Bucket        string     `json:"bucket,omitempty"`
+	Region        string     `json:"region,omitempty"`
+	Endpoint      string     `json:"endpoint,omitempty"`
+	Prefix        string     `json:"prefix,omitempty"`
+	DisableSSE    bool       `json:"disable_sse,omitempty"`
+	AccessKeyHint string     `json:"access_key_hint,omitempty"`
+	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
+}
+
+// PutHostStorageRequest is PUT /hosts/storage (DECISIONS I-3048).
+type PutHostStorageRequest struct {
+	Bucket          string `json:"bucket"`
+	Region          string `json:"region"`
+	Endpoint        string `json:"endpoint,omitempty"`
+	Prefix          string `json:"prefix,omitempty"`
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	DisableSSE      bool   `json:"disable_sse,omitempty"`
+}
+
+// TestHostStorageResult is POST /hosts/storage/test (DECISIONS I-3048).
+type TestHostStorageResult struct {
+	OK bool `json:"ok"`
+}
+
+func (c *Client) GetHostStorage(ctx context.Context) (*HostStorage, error) {
+	var out HostStorage
+	if err := c.get(ctx, "/hosts/storage", &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) PutHostStorage(ctx context.Context, req PutHostStorageRequest) (*HostStorage, error) {
+	var out HostStorage
+	if err := c.put(ctx, "/hosts/storage", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) TestHostStorage(ctx context.Context) (*TestHostStorageResult, error) {
+	var out TestHostStorageResult
+	if err := c.post(ctx, "/hosts/storage/test", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) DeleteHostStorage(ctx context.Context) (*HostStorage, error) {
+	var out HostStorage
+	if err := c.delete(ctx, "/hosts/storage", &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }

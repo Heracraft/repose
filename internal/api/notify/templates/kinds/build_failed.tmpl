@@ -1,0 +1,10 @@
+{{define "preheader"}}{{.M.Summary}}{{end}}
+{{define "heading"}}{{.Title}}{{end}}
+{{define "body"}}{{.M.Summary}}{{end}}
+{{define "link_label"}}View build log{{end}}
+{{define "link_url"}}{{.ProjectURL}}{{end}}
+{{define "secondary_label"}}{{if .M.Project}}Open in Workspace{{end}}{{end}}
+{{define "secondary_url"}}{{if .M.Project}}{{.WorkspaceURL}}{{end}}{{end}}
+{{define "command_label"}}Or open in your terminal{{end}}
+{{define "command"}}{{if .M.Project}}repose attach {{.M.Project}}{{end}}{{end}}
+{{define "why"}}About your machines.{{end}}

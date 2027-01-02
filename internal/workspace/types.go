@@ -180,6 +180,29 @@ type ThreadSummary struct {
 	CreatedAt    string  `json:"created_at,omitempty"`
 	UnsettledAt  string  `json:"unsettled_at,omitempty"`
 	RailPosition float64 `json:"rail_position,omitempty"`
+	// DeskItems is what agents put beside this thread for the person, kept
+	// with the thread; DeskUnseen counts those the person has not opened
+	// (docs/interfaces/workspace-attention.md). A page reads the items from
+	// GET .../desk, where a child thread sees only its own.
+	DeskItems  []DeskItem `json:"desk_items,omitempty"`
+	DeskUnseen int        `json:"desk_unseen,omitempty"`
+	// Outcome says how the last turn ended: "ok", or "failed" when the turn
+	// errored or its last command ended in an error. Empty while a turn runs
+	// and after one the person stopped. Handoff is the one line a tab shows
+	// for the thread (docs/interfaces/workspace-attention.md). Never log it.
+	Outcome string   `json:"outcome,omitempty"`
+	Handoff *Handoff `json:"handoff,omitempty"`
+}
+
+// Handoff is one line about where a thread stands: the agent's own, written
+// with `repose-workspace handoff`, or the first sentence of its last reply.
+// A stored Handoff is never changed in place: a new one replaces it.
+type Handoff struct {
+	Line   string `json:"line"`
+	Needs  string `json:"needs,omitempty"` // answer | review | nothing
+	Source string `json:"source"`          // agent | reply
+	At     string `json:"at"`
+	TurnID string `json:"turn_id,omitempty"`
 }
 
 type ToolStep struct {
@@ -383,6 +406,8 @@ type PendingApproval struct {
 	SubagentThreadID string                    `json:"subagent_thread_id,omitempty"`
 	SubagentTitle    string                    `json:"subagent_title,omitempty"`
 	SubagentRole     string                    `json:"subagent_role,omitempty"`
+	ParentManaged    bool                      `json:"parent_managed,omitempty"`
+	ApproverThreadID string                    `json:"approver_thread_id,omitempty"`
 	Kind             string                    `json:"kind"`
 	Connector        string                    `json:"connector,omitempty"`
 	ProviderKind     string                    `json:"provider_kind,omitempty"`
@@ -403,6 +428,12 @@ type PendingApproval struct {
 	DecisionScope    string                    `json:"decision_scope,omitempty"`
 	Status           string                    `json:"status"`
 	CreatedAt        string                    `json:"created_at"`
+	// Cwd and Branch are the asking thread's folder and branch. GroupKey is
+	// the same for two requests only when kind, tool, folder, branch and the
+	// whole tool input are the same. Cwd is the tenant's: never log it.
+	Cwd      string `json:"cwd,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	GroupKey string `json:"group_key,omitempty"`
 }
 
 type ConnectorScope struct {
@@ -652,7 +683,7 @@ type HealthResponse struct {
 
 // daemonFeatures grows with each group of routes that a page may call. A word
 // is never taken back while a page in use asks for it.
-var daemonFeatures = []string{"agent_logins", "batch", "goals", "scripts", "stop_port", "usage"}
+var daemonFeatures = []string{"agent_logins", "attention", "batch", "desk", "goals", "handoff", "scripts", "stop_port", "usage"}
 
 type FleetResponse struct {
 	Machines      []Machine `json:"machines"`
@@ -829,6 +860,10 @@ type UpdateThreadRequest struct {
 	// ContinueAfterLimit says whether a thread a usage limit holds goes on by
 	// itself when the limit lifts.
 	ContinueAfterLimit *bool `json:"continue_after_limit,omitempty"`
+	// CeilingThreadID (internal, never decoded from JSON) enforces that an
+	// AccessMode update on a descendant subagent cannot exceed that ancestor's
+	// live AccessMode under ThreadRunner.mu (DECISIONS I-3050).
+	CeilingThreadID string `json:"-"`
 }
 
 type GitStageRequest struct {

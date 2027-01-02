@@ -48,15 +48,16 @@ const SettingHostInstall = "host_install_command"
 // on the POST answer, which is the only answer that carries it.
 func hostJSON(h *store.Host, projects, running int, token string, expires any, install map[string]any) map[string]any {
 	out := map[string]any{
-		"id":               h.ID.String(),
-		"name":             h.Name,
-		"state":            h.State,
-		"mem_bytes":        h.MemBytes,
-		"vcpus":            h.VCPUs,
-		"cores":            h.Cores,
-		"projects":         projects,
-		"running_projects": running,
-		"created_at":       h.CreatedAt,
+		"id":                 h.ID.String(),
+		"name":               h.Name,
+		"state":              h.State,
+		"mem_bytes":          h.MemBytes,
+		"vcpus":              h.VCPUs,
+		"cores":              h.Cores,
+		"projects":           projects,
+		"running_projects":   running,
+		"has_remote_storage": h.SnapshotStoreID != nil,
+		"created_at":         h.CreatedAt,
 	}
 	if h.Draining && h.State == "ready" {
 		// `repose-admin hosts drain` sets the flag before the state
@@ -95,6 +96,9 @@ func hostJSON(h *store.Host, projects, running int, token string, expires any, i
 	}
 	if h.RegisteredAt != nil {
 		out["registered_at"] = *h.RegisteredAt
+	}
+	if len(h.LocalAddrs) > 0 {
+		out["local_addrs"] = h.LocalAddrs
 	}
 	if token != "" {
 		out["join_token"] = token
@@ -140,10 +144,11 @@ func (s *Server) hostCounts(r *http.Request, hostID uuid.UUID) (projects, runnin
 
 // hostSnapshots counts the live snapshots kept on the host's disk, which
 // removing the host deletes (DECISIONS I-1542): the host rm question
-// names the number.
+// names the number. Snapshots stored in a BYO S3 bucket survive host removal
+// (DECISIONS I-3048) and are excluded here.
 func (s *Server) hostSnapshots(r *http.Request, hostID uuid.UUID) (n int, err error) {
 	err = s.d.Pool.QueryRow(r.Context(), `select count(*) from snapshots s
-		  where s.host_id = $1 and s.gone_with_host is null and `+store.RestorableSnapshotWhere, hostID).Scan(&n)
+		  where s.host_id = $1 and s.snapshot_store_id is null and s.gone_with_host is null and `+store.RestorableSnapshotWhere, hostID).Scan(&n)
 	return n, err
 }
 
@@ -440,6 +445,15 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		// so it gets its place on the hub now and reaches the api over
 		// WireGuard from its first boot (DECISIONS I-1380).
 		hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID)
+		if err != nil {
+			return err
+		}
+		// Automatically attach the account's BYO S3 snapshot store (if
+		// configured) so replacement hosts immediately inherit off-host
+		// backups (DECISIONS I-3048).
+		_, err = tx.Exec(r.Context(), `update hosts
+			set snapshot_store_id = (select id from snapshot_stores where account_id = $2)
+			where id = $1`, hostID, u.ID)
 		return err
 	})
 	if errors.Is(err, hostmgr.ErrNoSlot) {
@@ -529,8 +543,13 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 		if err := hostmgr.NotifyPeers(r.Context(), tx); err != nil {
 			return err
 		}
+		// Wake api-grpc localedge immediately so a retired owned host disables
+		// its LAN/VPN listener without waiting for the next heartbeat (I-3041).
+		if _, err := tx.Exec(r.Context(), "select pg_notify('cert_revoked', $1)", u.ID.String()); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(r.Context(), `update snapshots set gone_with_host = $2
-		  where host_id = $1 and gone_with_host is null and deleted_at is null`, h.ID, h.Name); err != nil {
+		  where host_id = $1 and snapshot_store_id is null and gone_with_host is null and deleted_at is null`, h.ID, h.Name); err != nil {
 			return err
 		}
 		return s.destroyWithHost(r.Context(), tx, "user:"+u.ID.String(), projects)

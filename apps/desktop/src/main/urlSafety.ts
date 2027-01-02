@@ -31,6 +31,116 @@ export function isTrustedDaemonUrl(rawUrl: string, daemonAddr: string): boolean 
 	);
 }
 
+/**
+ * Extracts a canonical origin for trusted renderer URLs (including the custom
+ * `repose-app://desktop` protocol where Node's WHATWG URL.origin is `"null"`).
+ */
+export function extractRendererOrigin(rawUrl: string): string | null {
+	if (!rawUrl || typeof rawUrl !== 'string') return null;
+	try {
+		const u = new URL(rawUrl.trim());
+		if (u.protocol === 'repose-app:') {
+			return u.host ? `${u.protocol}//${u.host.toLowerCase()}` : null;
+		}
+		if (u.protocol === 'http:' || u.protocol === 'https:') {
+			return u.origin && u.origin !== 'null' ? u.origin : null;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+export interface DaemonAuthFrameInfo {
+	parent?: unknown | null;
+	origin?: string | null;
+	url?: string | null;
+}
+
+export interface DaemonAuthRequestDetails {
+	url: string;
+	webContentsId?: number;
+	resourceType?: string;
+	frame?: DaemonAuthFrameInfo | null;
+	requestHeaders?: Record<string, string>;
+}
+
+/**
+ * Determines whether the main-process webRequest hook may attach the sidecar
+ * bearer token to an outgoing request.
+ *
+ * Requires ALL of:
+ * 1. Requesting WebContents is in `trustedWebContentsIds`.
+ * 2. Target URL is a loopback `/desktop/v1/` URL for the active daemon.
+ * 3. Request is NOT a subFrame navigation and originates from a top-level frame
+ *    (`frame.parent === null`), never from a preview iframe or nested frame.
+ * 4. Requesting frame's origin (and URL origin, if present) is in
+ *    `allowedRendererOrigins` (never `"null"` or a loopback preview port).
+ * 5. If the request carries an HTTP `Origin` header, it also matches
+ *    `allowedRendererOrigins`.
+ */
+export function shouldAttachDaemonAuthHeader(
+	details: DaemonAuthRequestDetails,
+	daemonAddr: string,
+	trustedWebContentsIds: ReadonlySet<number>,
+	allowedRendererOrigins: ReadonlySet<string>
+): boolean {
+	if (
+		typeof details.webContentsId !== 'number' ||
+		!trustedWebContentsIds.has(details.webContentsId) ||
+		!isTrustedDaemonUrl(details.url, daemonAddr) ||
+		details.resourceType === 'subFrame' ||
+		allowedRendererOrigins.size === 0
+	) {
+		return false;
+	}
+
+	let frame: DaemonAuthFrameInfo | null | undefined;
+	try {
+		frame = details.frame;
+	} catch {
+		return false;
+	}
+	if (!frame || frame.parent !== null) {
+		return false;
+	}
+
+	let frameOrigin = '';
+	if (typeof frame.origin === 'string') {
+		const trimmed = frame.origin.trim();
+		if (trimmed === 'null') {
+			return false;
+		}
+		frameOrigin = trimmed;
+	}
+
+	const frameUrl = typeof frame.url === 'string' ? frame.url.trim() : '';
+	const urlOrigin = frameUrl ? extractRendererOrigin(frameUrl) : null;
+
+	if (!frameOrigin) {
+		if (!urlOrigin) return false;
+		frameOrigin = urlOrigin;
+	} else if (frameUrl && urlOrigin !== frameOrigin) {
+		return false;
+	}
+
+	if (!allowedRendererOrigins.has(frameOrigin)) {
+		return false;
+	}
+
+	if (details.requestHeaders) {
+		for (const [k, v] of Object.entries(details.requestHeaders)) {
+			if (k.toLowerCase() === 'origin' && v) {
+				if (!allowedRendererOrigins.has(v.trim())) {
+					return false;
+				}
+			}
+		}
+	}
+
+	return true;
+}
+
 export function isLoopbackPreviewUrl(rawUrl: string): boolean {
 	if (!rawUrl || typeof rawUrl !== 'string') return false;
 	try {

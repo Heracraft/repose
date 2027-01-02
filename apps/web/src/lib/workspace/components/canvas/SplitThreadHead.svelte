@@ -14,6 +14,7 @@
 		contextMenuTarget,
 		type ContextMenuInput
 	} from '$lib/workspace/contextMenu.svelte';
+	import { DESK_SIDE_DRAG_TYPE } from '$lib/workspace/deskTabs.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore, type ThreadTarget } from '$lib/workspace/store.svelte';
 	import InspectorHead from '../inspector/InspectorHead.svelte';
@@ -173,11 +174,20 @@
 
 <InspectorHead {fullWidth} {onToggleFullWidth} {onClose} class="sth">
 	{#snippet left()}
+		<!-- Dragged onto the header's tabs, the side thread takes the centre. -->
 		<div
 			class="sth-lead"
 			class:is-focused={focused}
 			data-testid="split-thread-head"
 			use:contextMenuTarget={{ label: 'Thread actions', build: headContextMenu }}
+			role="group"
+			draggable={!renaming}
+			ondragstart={(e) => {
+				if (!e.dataTransfer) return;
+				e.dataTransfer.setData(DESK_SIDE_DRAG_TYPE, `${threadTarget.machine}::${threadTarget.threadId}`);
+				e.dataTransfer.setData('text/plain', title);
+				e.dataTransfer.effectAllowed = 'move';
+			}}
 		>
 			{#if status === 'working'}
 				<span class="sth-mark" title="Working"><WorkMark thread size={12} /></span>

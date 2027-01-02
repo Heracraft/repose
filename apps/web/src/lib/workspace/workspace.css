@@ -167,6 +167,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-rail-bg: #f7f8fa;
 	--ws-chrome-bg: #f7f8fa;
 	--ws-canvas-bg: #ffffff;
+	/* The Workspace header, which the shown tab cuts through to the canvas. */
+	--ws-tab-track-bg: #f7f8fa;
 	--ws-elevated-bg: #ffffff;
 	--ws-invert-bg: #111113;
 	--ws-invert-ink: #ffffff;
@@ -528,6 +530,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-rail-bg: #0c0c0e;
 		--ws-chrome-bg: #0c0c0e;
 		--ws-canvas-bg: #09090b;
+		--ws-tab-track-bg: #111113;
 		--ws-elevated-bg: #111113;
 		--ws-invert-bg: #f4f4f5;
 		--ws-invert-ink: #09090b;
@@ -829,6 +832,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-rail-bg: #0c0c0e;
 	--ws-chrome-bg: #0c0c0e;
 	--ws-canvas-bg: #09090b;
+	--ws-tab-track-bg: #111113;
 	--ws-elevated-bg: #111113;
 	--ws-invert-bg: #f4f4f5;
 	--ws-invert-ink: #09090b;
@@ -3185,7 +3189,9 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 .ws-root.ws-host-mac-titlebar .top-header button,
 .ws-root.ws-host-mac-titlebar .top-header a,
 .ws-root.ws-host-mac-titlebar .top-header input,
-.ws-root.ws-host-mac-titlebar .top-header [role='menu'] {
+.ws-root.ws-host-mac-titlebar
+	.top-header
+	:is([role='menu'], [role='tab'], [role='dialog'], [role='listbox'], [role='option']) {
 	-webkit-app-region: no-drag;
 }
 

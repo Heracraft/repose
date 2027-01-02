@@ -1,0 +1,10 @@
+Your Solo free trial hit its egress limit
+
+Your machines sent 25.4 GB, reaching your Solo free trial's 25 GB cap, so we stopped them.
+
+Choose a plan to start your machines again.
+
+Choose a plan: https://repose.run/billing
+
+--
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run

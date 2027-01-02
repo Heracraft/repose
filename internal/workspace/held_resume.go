@@ -679,16 +679,10 @@ func (r *ThreadRunner) addReplayedLocked(k string) {
 	if act == nil || act.replay == nil || act.replay.text.Len() == 0 || td == nil {
 		return
 	}
-	text := act.replay.text.String()
+	text := r.redactor.Redact(act.replay.text.String())
 	act.replay.text.Reset()
 	if i := turnIndexByID(td, act.turnID); i >= 0 {
-		t := &td.Turns[i]
-		t.AssistantMD += text
-		if n := len(t.Blocks); n > 0 && t.Blocks[n-1].Kind == "text" {
-			t.Blocks[n-1].Text += text
-		} else {
-			t.Blocks = append(t.Blocks, TurnBlock{Kind: "text", Text: text})
-		}
+		appendTurnAssistantText(&td.Turns[i], text)
 	}
 }
 

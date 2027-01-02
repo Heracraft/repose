@@ -208,6 +208,8 @@ type Fake struct {
 	// hostAddressesFull is SetHostAddressesFull: every host address in
 	// the deployment is held (ENG-215).
 	hostAddressesFull bool
+	// hostStorageTestErr makes POST /v1/hosts/storage/test fail with this message (I-3048).
+	hostStorageTestErr string
 	// defaultRuntime is settings.default_guest_runtime (I-1462); "" is nix.
 	defaultRuntime string
 	// noRuntimeHost is a guest runtime no host runs (SetNoRuntimeHost):
@@ -841,6 +843,10 @@ func (f *Fake) register() {
 	// The hosts a user owns (DECISIONS I-1366).
 	f.handle("GET /v1/hosts", f.listHosts)
 	f.handle("POST /v1/hosts", f.createHost)
+	f.handle("GET /v1/hosts/storage", f.getHostStorage)
+	f.handle("PUT /v1/hosts/storage", f.putHostStorage)
+	f.handle("POST /v1/hosts/storage/test", f.testHostStorage)
+	f.handle("DELETE /v1/hosts/storage", f.deleteHostStorage)
 	f.handle("DELETE /v1/hosts/{id}", f.deleteHost)
 	f.handle("POST /v1/hosts/{id}/restart", f.restartHost)
 	f.handle("PUT /v1/hosts/{id}/update-hold", f.setUpdateHold)

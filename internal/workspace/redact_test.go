@@ -264,7 +264,7 @@ func TestSecretsDirRotationBase64AndDeletion(t *testing.T) {
 
 	secDir := t.TempDir()
 	multiPEM := "-----BEGIN CUSTOM THING-----\nLINE_ONE_PLANTED_MULTI_SECRET_111\nLINE_TWO_PLANTED_MULTI_SECRET_222\n-----END CUSTOM THING-----\n"
-	apiTok := "repose_tok_PLANTED_ROTATABLE_887766"
+	apiTok := "custom_opaque_PLANTED_ROTATABLE_887766"
 	if err := os.WriteFile(filepath.Join(secDir, "MULTI"), []byte(multiPEM), 0o400); err != nil {
 		t.Fatal(err)
 	}
@@ -573,6 +573,254 @@ func TestRunnerPersistAndColdLoadScrubOutsideMutex(t *testing.T) {
 	}
 	if strings.Contains(td.Turns[0].AssistantMD, plantedSecret) || !strings.Contains(td.Turns[0].AssistantMD, "keep_ok") {
 		t.Fatalf("cold-loaded thread leaked secret or lost safe text: %q", td.Turns[0].AssistantMD)
+	}
+}
+
+func TestRedactSecretsPatternOnlyProviderFormatsAndStreamHoldback(t *testing.T) {
+	t.Parallel()
+
+	// Empty SecretsDir models Desktop local mode where only pattern-based redaction runs.
+	red := NewWorkspaceRedactor("")
+
+	// Construct synthetic tokens via concatenation to avoid tripping static secret scanners.
+	cases := []struct {
+		name   string
+		token  string
+		secret string
+		prefix string
+	}{
+		{"stripe_sk_live", "sk_" + "live_" + "TestFakeStripeKey9988776655", "TestFakeStripeKey9988776655", "sk_" + "live_"},
+		{"stripe_sk_test", "sk_" + "test_" + "TestFakeStripeKey1122334455", "TestFakeStripeKey1122334455", "sk_" + "test_"},
+		{"stripe_rk_live", "rk_" + "live_" + "TestFakeRestricted99887766", "TestFakeRestricted99887766", "rk_" + "live_"},
+		{"stripe_rk_test", "rk_" + "test_" + "TestFakeRestricted11223344", "TestFakeRestricted11223344", "rk_" + "test_"},
+		{"stripe_whsec", "wh" + "sec_" + "TestFakeWebhookSecret998877", "TestFakeWebhookSecret998877", "wh" + "sec_"},
+		{"polar_oat", "polar_" + "oat_" + "TestFakePolarOAuth123456", "TestFakePolarOAuth123456", "polar_" + "oat_"},
+		{"polar_generic", "polar_" + "TestFakePolarToken998877", "TestFakePolarToken998877", "polar_"},
+		{"anthropic", "sk-" + "ant-" + "api03-TestFakeAnthropic998877", "TestFakeAnthropic998877", "sk-" + "ant-"},
+		{"openrouter", "sk-" + "or-v1-" + "TestFakeOpenRouter998877", "TestFakeOpenRouter998877", "sk-" + "or-v1-"},
+		{"openai_proj", "sk-" + "proj-" + "TestFakeOpenAIProj998877", "TestFakeOpenAIProj998877", "sk-" + "proj-"},
+		{"openai_legacy", "sk-" + "TestFakeOpenAIKey0123456789abcdef", "TestFakeOpenAIKey0123456789abcdef", "sk-"},
+		{"aws_akia", "AK" + "IA" + "IOSFODNN7TESTFAK", "IOSFODNN7TESTFAK", "AK" + "IA"},
+		{"aws_asia", "AS" + "IA" + "IOSFODNN7TESTFAK", "IOSFODNN7TESTFAK", "AS" + "IA"},
+		{"github_ghp", "gh" + "p_" + "TestFakeGitHubPat1234567890abcd", "TestFakeGitHubPat1234567890abcd", "gh" + "p_"},
+		{"github_ghs", "gh" + "s_" + "TestFakeGitHubSrv1234567890abcd", "TestFakeGitHubSrv1234567890abcd", "gh" + "s_"},
+		{"github_pat", "github_" + "pat_" + "11TESTFAKE0123456789_abcdef", "11TESTFAKE0123456789_abcdef", "github_" + "pat_"},
+		{"repose_rpt", "rp" + "t_" + "TestFakeReposeTok1234567890", "TestFakeReposeTok1234567890", "rp" + "t_"},
+		{"repose_tok", "repose_" + "tok_" + "TestFakeReposeApi998877", "TestFakeReposeApi998877", "repose_" + "tok_"},
+		{"slack_xoxb", "xo" + "xb-" + "1234567890-1234567890123-TestFakeSlack", "TestFakeSlack", "xo" + "xb-"},
+		{"slack_xoxp", "xo" + "xp-" + "9988776655-1234567890123-TestFakeSlack", "TestFakeSlack", "xo" + "xp-"},
+		{"gcp_aiza", "AI" + "za" + "SyTestFakeGcpApiKey0123456789abcdef", "SyTestFakeGcpApiKey0123456789abcdef", "AI" + "za"},
+		{"standalone_jwt", "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" + ".eyJ" + "zdWIiOiJ0ZXN0ZmFrZV91c2VyIn0" + ".TestFakeJwtSig123456", "TestFakeJwtSig123456", ""},
+	}
+
+	for _, tc := range cases {
+		in := "before " + tc.token + " after"
+		got := red.Redact(in)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("%s leaked secret %q in %q", tc.name, tc.secret, got)
+		}
+		if !strings.Contains(got, tc.prefix+"[REDACTED]") {
+			t.Fatalf("%s missing %q in %q", tc.name, tc.prefix+"[REDACTED]", got)
+		}
+		if !strings.HasPrefix(got, "before ") || !strings.HasSuffix(got, " after") {
+			t.Fatalf("%s corrupted surrounding text: %q", tc.name, got)
+		}
+		if twice := red.Redact(got); twice != got {
+			t.Fatalf("%s not idempotent:\nfirst:  %q\nsecond: %q", tc.name, got, twice)
+		}
+
+		// Verify 1-byte and 3-byte chunked streaming never leaks a single secret byte.
+		for _, chunkSize := range []int{1, 3} {
+			g := newStepStreamGate(red)
+			var assembled strings.Builder
+			for pos := 0; pos < len(in); pos += chunkSize {
+				end := min(len(in), pos+chunkSize)
+				delta := g.push(in[pos:end])
+				if strings.Contains(delta, tc.secret) {
+					t.Fatalf("%s chunk=%d leaked in live delta %q", tc.name, chunkSize, delta)
+				}
+				assembled.WriteString(delta)
+			}
+			assembled.WriteString(g.flush())
+			final := assembled.String()
+			if strings.Contains(final, tc.secret) {
+				t.Fatalf("%s chunk=%d leaked in assembled stream %q", tc.name, chunkSize, final)
+			}
+			if !strings.Contains(final, "[REDACTED]") {
+				t.Fatalf("%s chunk=%d missing [REDACTED] in assembled stream %q", tc.name, chunkSize, final)
+			}
+		}
+	}
+
+	// False-positive checks for benign identifiers sharing generic prefixes.
+	benign := []string{
+		"const polar_coordinates_grid = compute()",
+		"func rpt_monthly_summary_report() {}",
+		"sk-kebab-case-slug-identifier-name",
+		"repose-desktop-daemon is ready",
+		"AKIA_SHORT",
+	}
+	for _, s := range benign {
+		if got := red.Redact(s); got != s {
+			t.Fatalf("benign identifier mutated:\nin:  %q\ngot: %q", s, got)
+		}
+	}
+}
+
+func TestEmitDeltaLiveStreamingAndHeldReplayRedaction(t *testing.T) {
+	t.Parallel()
+
+	secDir := t.TempDir()
+	namedSecret := "opaque_live_delta_secret_445566"
+	if err := os.WriteFile(filepath.Join(secDir, "CUSTOM_SECRET"), []byte(namedSecret), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	patternSecret := "sk_" + "live_" + "LiveDeltaChunkedSecret998877"
+
+	broker := NewEventBroker()
+	defer broker.Close()
+	subCh, unsub := broker.Subscribe()
+	defer unsub()
+
+	fleet := NewFleetManager(t.TempDir(), "", false, broker)
+	gov := NewGovernanceManager(fleet.LocalSlug(), false, broker)
+	r := NewThreadRunner(fleet, gov, NewTranscriptScanner(t.TempDir()), broker, false)
+	defer r.Close()
+	r.SetRedactor(NewWorkspaceRedactor(secDir))
+
+	machine := fleet.LocalSlug()
+	threadID := "thr-live-delta-redact-01"
+	turnID := "turn-1"
+	k := threadKey(machine, threadID)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	r.mu.Lock()
+	r.managed[k] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:        threadID,
+			Machine:   machine,
+			Title:     "Live delta redaction",
+			Agent:     AgentClaude,
+			Status:    "working",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		Turns: []Turn{
+			{
+				ID:        turnID,
+				Prompt:    "check",
+				Streaming: true,
+			},
+		},
+	}
+	r.active[k] = &activeRun{
+		turnID:     turnID,
+		ownedTurns: map[string]bool{turnID: true},
+		agent:      AgentClaude,
+	}
+	r.mu.Unlock()
+
+	// Stream a message containing both a pattern-matched Stripe key and a named secret split in 3-byte chunks.
+	preStepText := "Found keys: " + patternSecret + " and " + namedSecret + " before step"
+	for pos := 0; pos < len(preStepText); pos += 3 {
+		end := min(len(preStepText), pos+3)
+		r.emitDelta(machine, threadID, turnID, preStepText[pos:end])
+	}
+
+	// Verify in-memory AssistantMD has ZERO leaked secret bytes even while streaming!
+	r.mu.Lock()
+	midMD := r.managed[k].Turns[0].AssistantMD
+	r.mu.Unlock()
+	for _, leak := range []string{"LiveDeltaChunkedSecret998877", namedSecret} {
+		if strings.Contains(midMD, leak) {
+			t.Fatalf("live streaming AssistantMD leaked %q before finishTurn: %q", leak, midMD)
+		}
+	}
+
+	// Block transition: emitting a step must flush held pre-step text cleanly before the step block.
+	r.emitStep(machine, threadID, turnID, ToolStep{
+		ID:     "step-1",
+		Kind:   "bash",
+		Label:  "echo ok",
+		Status: "done",
+		Output: "ok",
+	})
+
+	// Emit trailing text with another chunked secret right at turn end (flushed by finishTurn).
+	postStepSecret := "gh" + "p_" + "TrailingTurnEndSecret1234567890"
+	postStepText := "After step: " + postStepSecret
+	for pos := 0; pos < len(postStepText); pos += 4 {
+		end := min(len(postStepText), pos+4)
+		r.emitDelta(machine, threadID, turnID, postStepText[pos:end])
+	}
+
+	r.finishTurn(machine, threadID, turnID, 100, 50, 20, "claude")
+
+	// Drain all SSE events and verify ZERO live thread.delta events leaked any secret!
+	var deltaEvents []string
+	for {
+		select {
+		case ev := <-subCh:
+			if ev.Type == "thread.delta" && ev.Delta != "" {
+				deltaEvents = append(deltaEvents, ev.Delta)
+				for _, leak := range []string{"LiveDeltaChunkedSecret998877", namedSecret, "TrailingTurnEndSecret1234567890"} {
+					if strings.Contains(ev.Delta, leak) {
+						t.Fatalf("SSE thread.delta leaked %q in delta %q", leak, ev.Delta)
+					}
+				}
+			}
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if len(deltaEvents) == 0 {
+		t.Fatal("expected live SSE thread.delta events")
+	}
+
+	// Check final persisted/in-memory turn state and block ordering.
+	r.mu.Lock()
+	turn := r.managed[k].Turns[0]
+	r.mu.Unlock()
+	for _, leak := range []string{"LiveDeltaChunkedSecret998877", namedSecret, "TrailingTurnEndSecret1234567890"} {
+		if strings.Contains(turn.AssistantMD, leak) {
+			t.Fatalf("final AssistantMD leaked %q: %q", leak, turn.AssistantMD)
+		}
+	}
+	if !strings.Contains(turn.AssistantMD, "Found keys: ") || !strings.Contains(turn.AssistantMD, "before step") || !strings.Contains(turn.AssistantMD, "After step: ") {
+		t.Fatalf("final AssistantMD lost safe prose: %q", turn.AssistantMD)
+	}
+	if len(turn.Blocks) != 3 || turn.Blocks[0].Kind != "text" || turn.Blocks[1].Kind != "step" || turn.Blocks[2].Kind != "text" {
+		t.Fatalf("unexpected block ordering after step transition: %+v", turn.Blocks)
+	}
+	if !strings.HasSuffix(turn.Blocks[0].Text, "before step") {
+		t.Fatalf("pre-step text block did not flush before step transition: %q", turn.Blocks[0].Text)
+	}
+
+	// Verify addReplayedLocked (held_resume.go) redacts replayed text before mutating turn.
+	replayThreadID := "thr-replay-redact-01"
+	rk := threadKey(machine, replayThreadID)
+	r.mu.Lock()
+	r.managed[rk] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{ID: replayThreadID, Machine: machine, Agent: AgentClaude},
+		Turns:         []Turn{{ID: "t-replay", Streaming: true}},
+	}
+	rep := &heldReplay{over: make(chan struct{})}
+	rep.text.WriteString("Replayed: " + patternSecret + " and " + namedSecret)
+	r.active[rk] = &activeRun{
+		turnID: "t-replay",
+		replay: rep,
+	}
+	r.addReplayedLocked(rk)
+	replayedMD := r.managed[rk].Turns[0].AssistantMD
+	r.mu.Unlock()
+	for _, leak := range []string{"LiveDeltaChunkedSecret998877", namedSecret} {
+		if strings.Contains(replayedMD, leak) {
+			t.Fatalf("addReplayedLocked leaked %q: %q", leak, replayedMD)
+		}
+	}
+	if !strings.Contains(replayedMD, "Replayed: ") || !strings.Contains(replayedMD, "[REDACTED]") {
+		t.Fatalf("addReplayedLocked lost safe text or redaction marker: %q", replayedMD)
 	}
 }
 

@@ -1,0 +1,12 @@
+todo-app: destroyed in an hour
+
+todo-app is temporary: it is destroyed in 1h, with no snapshot kept. `repose keep todo-app` keeps it.
+
+Open in Workspace: https://repose.run/workspace/todo-app
+
+Or keep it from your terminal
+  repose keep todo-app
+
+--
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

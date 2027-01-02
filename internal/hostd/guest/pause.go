@@ -238,6 +238,8 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 		return refuse(whyCommandInFlight)
 	case m.onArriving(g.GuestID):
 		return refuse(whyImageArriving)
+	case reason == PauseReasonIdle && m.hasLocalSessions(g.GuestID):
+		return refuse(whyCommandInFlight)
 	}
 	// A guest with a park record is mid-park or waiting for an unpark;
 	// its hypervisor is paused or gone and the park owns it (S7).

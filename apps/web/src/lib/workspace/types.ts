@@ -96,6 +96,12 @@ export interface ThreadSummary {
 	access_mode: AccessMode;
 	bucket: ThreadBucket;
 	status: 'idle' | 'working' | 'needs_you' | 'error';
+	/** Things an agent put beside this thread that you have not opened (daemons with `desk`). */
+	desk_unseen?: number;
+	/** How the last turn ended: `failed` when it errored or its last command did not pass. */
+	outcome?: 'ok' | 'failed';
+	/** One line on where the thread stands: the agent's own, or the end of its last reply. */
+	handoff?: ThreadHandoff;
 	status_line?: string;
 	waiting_background?: boolean;
 	pinned: boolean;
@@ -613,6 +619,9 @@ export interface PendingApproval {
 	subagent_thread_id?: string;
 	subagent_title?: string;
 	subagent_role?: string;
+	/** True when a full-mode parent agent owns this subagent's tool_exec approval instead of the user (I-3050). */
+	parent_managed?: boolean;
+	approver_thread_id?: string;
 	kind: 'connector_grant' | 'tool_exec' | 'secret' | 'question' | 'questionnaire';
 	connector?: string;
 	provider_kind?: string;
@@ -643,6 +652,11 @@ export interface PendingApproval {
 	decision_scope?: 'once' | 'session';
 	status: 'pending' | 'granted' | 'denied';
 	created_at: string;
+	/** The folder the asking thread works in, and its branch. */
+	cwd?: string;
+	branch?: string;
+	/** Same for two requests only when kind, tool, folder, branch and the whole input match. */
+	group_key?: string;
 }
 
 export interface ConnectorGrant {
@@ -1220,6 +1234,7 @@ export interface WorkspaceEvent {
 		| 'usage.updated'
 		| 'goal.updated'
 		| 'goal.removed'
+		| 'desk.updated'
 		| 'daemon.restarting'
 		| 'resync.required'
 		| 'relay.message'
@@ -1298,6 +1313,85 @@ export interface FsResponse {
 }
 
 export type FileViewMode = 'preview' | 'code' | 'diff' | 'table' | 'tree' | 'raw';
+
+// ---------- Attention and desks (docs/interfaces/workspace-attention.md) ----------
+
+export interface ThreadHandoff {
+	line: string;
+	needs?: 'answer' | 'review' | 'nothing';
+	/** `agent`: written with `repose-workspace handoff`. `reply`: the daemon took it from the reply. */
+	source: 'agent' | 'reply';
+	at?: string;
+	/** The turn the line belongs to. */
+	turn_id?: string;
+}
+
+/** What this page tells a machine's daemon about your screen. Kept in memory there, for 90 s. */
+export interface AttentionBeat {
+	client_id: string;
+	kind: 'desktop' | 'phone';
+	visible: boolean;
+	input_at: string;
+	focused_thread_id?: string;
+	/** The side thread shown in the dock. */
+	beside_thread_id?: string;
+	open_thread_ids: string[];
+	/** The page is closing: the daemon forgets it now. */
+	gone?: boolean;
+}
+
+export interface DeskViewFile {
+	path: string;
+	worktree?: string;
+	lines?: string;
+	shown?: boolean;
+}
+
+/** What you have open beside one thread, as the daemon holds it for that thread's agent. */
+export interface DeskView {
+	surface: InspectorMode | '';
+	files: DeskViewFile[];
+	preview: { port: number; path?: string } | null;
+	terminal: { name: string; running: boolean; open: boolean } | null;
+	side_thread_id?: string;
+}
+
+export type DeskItemKind = 'file' | 'port' | 'commit' | 'thread';
+
+/** Something an agent put beside its thread for you to look at. */
+export interface DeskItem {
+	id: string;
+	kind: DeskItemKind;
+	path?: string;
+	worktree?: string;
+	lines?: string;
+	port?: number;
+	url_path?: string;
+	sha?: string;
+	thread_id?: string;
+	note?: string;
+	from_thread_id?: string;
+	/** `turn`: the daemon put it here when a turn ended (a file it edited, a link in its reply). */
+	source?: 'agent' | 'turn';
+	added_at: string;
+	seen: boolean;
+	seen_at?: string;
+}
+
+export interface DeskResponse {
+	thread_id: string;
+	person: 'here' | 'elsewhere' | 'away';
+	/** Where the person is, in facts an agent can doubt: how old each one is. */
+	presence?: {
+		on_thread: 'this' | 'other' | 'none';
+		input_age_s?: number;
+		beat_age_s?: number;
+		visible_pages: number;
+		other_window: boolean;
+	};
+	view: (DeskView & { client_kind?: string; updated_at?: string; age_s?: number }) | null;
+	items: DeskItem[];
+}
 
 export interface OpenFileTab {
 	id: string;

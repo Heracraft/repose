@@ -77,7 +77,7 @@ func TestSecretsRewrapVerifyAndKeysInit(t *testing.T) {
 			t.Errorf("verify output missing table %s:\n%s", tbl, got)
 		}
 	}
-	if !strings.Contains(got, "verified 0 remaining non-primary rows across 6 tables") {
+	if !strings.Contains(got, "verified 0 remaining non-primary rows across 7 tables") {
 		t.Fatalf("unexpected verify output:\n%s", got)
 	}
 }

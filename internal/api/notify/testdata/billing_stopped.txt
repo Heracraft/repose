@@ -1,11 +1,11 @@
-Your machines were stopped: a payment failed
+Your machines stopped: payment failed
 
 Your payment has been failing for three days, so todo-app was snapshotted and stopped.
 
-Each machine was snapshotted before it stopped. A payment brings the account back.
+We saved a snapshot of each machine before stopping it. Update your card to bring your account back.
 
-Your plan: https://repose.run/billing
+Update billing: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
-About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

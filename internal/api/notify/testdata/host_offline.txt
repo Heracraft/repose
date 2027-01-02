@@ -1,0 +1,9 @@
+Your host is offline
+
+Your host mini-1 stopped answering 5 minutes ago. Running machines on it are unreachable until it reconnects.
+
+Open hosts: https://repose.run/hosts
+
+--
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your hosts. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

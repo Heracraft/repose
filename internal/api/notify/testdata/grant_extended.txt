@@ -1,0 +1,12 @@
+todo-app: claude grant extended
+
+Auto-extended aws (s3:edit:acme/staging) by 30m until 19:00 UTC.
+
+Open in Workspace: https://repose.run/workspace/todo-app
+
+Or open in your terminal
+  repose attach todo-app
+
+--
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
+About your machines and agents. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

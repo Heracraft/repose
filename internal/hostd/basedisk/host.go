@@ -19,6 +19,13 @@ import (
 // file, so whatever starts the machine's hypervisor again opens the file.
 const RootNode = "root.img"
 
+// RootSocket is the per-guest NBD socket beside RootNode on a Mac: present
+// until the VM disconnects and base-disk detaches it (or a fresh start removes
+// it). Virtualization.framework refuses to restore an NBD-saved state onto a
+// regular file (VZErrorCode 12), so hostd refuses saves while RootSocket is
+// present (DECISIONS I-2694).
+const RootSocket = "root.nbd"
+
 // Units starts a server as a service of its own.
 type Units interface {
 	Run(ctx context.Context, unit string, props, argv []string) error
@@ -228,4 +235,11 @@ func (*Host) OnImage(guestDir string) bool {
 	// A link to nothing is none: that machine is long gone.
 	st, err := os.Stat(filepath.Join(guestDir, RootNode))
 	return err == nil && st.Mode()&(os.ModeDevice|os.ModeSocket) != 0
+}
+
+// OnNBD reports whether guestDir still holds an NBD root socket (Mac). True
+// from an arriving boot until the machine stops and detaches or starts fresh.
+func OnNBD(guestDir string) bool {
+	st, err := os.Lstat(filepath.Join(guestDir, RootSocket))
+	return err == nil && st.Mode()&os.ModeSocket != 0
 }

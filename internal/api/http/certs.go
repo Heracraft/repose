@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -44,11 +45,37 @@ func (s *Server) issueCert(w http.ResponseWriter, r *http.Request) error {
 	}
 	s.d.Metrics.CertsIssuedTotal.Inc()
 	obs.Logger(r.Context(), s.d.Log).Info("certificate issued", "event", "cert_issue", "cert_serial", issued.Serial, "projects", len(ids))
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"certificate": issued.Certificate, "serial": issued.Serial, "expires_at": issued.ExpiresAt,
 		"gateway": map[string]any{"host": s.d.Gateway.Host, "port": s.d.Gateway.Port, "host_ca_pub": s.d.CA.HostCAPub()},
-	})
+	}
+	if localHosts, err := s.localHostsForProjects(r.Context(), u.ID, ids); err == nil && len(localHosts) > 0 {
+		resp["local_hosts"] = localHosts
+	}
+	writeJSON(w, http.StatusOK, resp)
 	return nil
+}
+
+func (s *Server) localHostsForProjects(ctx context.Context, userID uuid.UUID, projectIDs []uuid.UUID) (map[string][]string, error) {
+	rows, err := s.d.Pool.Query(ctx, `select distinct h.id, h.local_addrs
+		from projects p join hosts h on h.id = p.host_id
+		where p.id = any($1) and p.user_id = $2 and h.owner_account_id = $2 and cardinality(h.local_addrs) > 0`, projectIDs, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]string)
+	for rows.Next() {
+		var hid uuid.UUID
+		var addrs []string
+		if err := rows.Scan(&hid, &addrs); err != nil {
+			return nil, err
+		}
+		if len(addrs) > 0 {
+			out[hid.String()] = addrs
+		}
+	}
+	return out, rows.Err()
 }
 
 func (s *Server) revokeCert(w http.ResponseWriter, r *http.Request) error {

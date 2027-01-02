@@ -1,0 +1,8 @@
+{{define "preheader"}}Notifications for {{.M.Project}} are paused until the top of the hour.{{end}}
+{{define "heading"}}{{.Title}}{{end}}
+{{define "body"}}{{.M.Summary}}{{end}}
+{{define "link_label"}}{{if .M.Project}}Open in Workspace{{end}}{{end}}
+{{define "link_url"}}{{if .M.Project}}{{.WorkspaceURL}}{{end}}{{end}}
+{{define "quiet_label"}}View project events{{end}}
+{{define "quiet_url"}}{{.ProjectURL}}{{end}}
+{{define "why"}}About your machines.{{end}}

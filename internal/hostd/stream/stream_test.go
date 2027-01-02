@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -373,4 +375,38 @@ func TestFirstMaxBackoffBeforeTheFirstSession(t *testing.T) {
 	if n := run(Config{BackoffBase: 200 * time.Millisecond, FirstMaxBackoff: 50 * time.Millisecond}); n < 6 {
 		t.Fatalf("with a 50 ms cap only %d tries in 700 ms", n)
 	}
+}
+
+type permDeniedServer struct {
+	hostdv1.UnimplementedHostServiceServer
+}
+
+func (*permDeniedServer) Session(hostdv1.HostService_SessionServer) error {
+	return status.Error(codes.PermissionDenied, "host is retired")
+}
+
+// Regression test (found on real AWS x86 host removal): when the server rejects
+// Session with PermissionDenied before reading Hello, gRPC's client Send returns
+// io.EOF and Recv must be called to surface codes.PermissionDenied so
+// OnPermissionDenied fires immediately.
+func TestPermissionDeniedUnpackedOnSendEOF(t *testing.T) {
+	ln := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer()
+	hostdv1.RegisterHostServiceServer(gs, &permDeniedServer{})
+	t.Cleanup(func() { gs.Stop(); _ = ln.Close() })
+	go func() { _ = gs.Serve(ln) }()
+
+	var denied atomic.Int32
+	s := New(Config{
+		BackoffBase: 50 * time.Millisecond,
+		OnPermissionDenied: func() {
+			denied.Add(1)
+		},
+	}, bufDialer{ln}, &hostStub{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+
+	waitFor(t, "OnPermissionDenied called", func() bool { return denied.Load() > 0 })
 }

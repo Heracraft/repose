@@ -1,6 +1,10 @@
-{{define "heading"}}Your machine was stopped: a cryptocurrency miner was running{{end}}
-{{define "body"}}{{.M.Summary}}
+{{define "preheader"}}{{.M.Summary}}{{end}}
+{{define "heading"}}{{.Subject}}{{end}}
+{{define "body"}}{{.M.Summary}}{{if not .IsTrialCPU}}
 
-Mining is against the terms. Look at the machine before you start it again.{{end}}
-{{define "command_label"}}Attach from your laptop{{end}}
-{{define "command"}}{{if .M.Project}}repose attach --project {{.M.Project}}{{end}}{{end}}
+Mining breaks the terms. Check the machine before you start it again.{{end}}{{end}}
+{{define "link_label"}}{{if .M.Project}}Open in Workspace{{end}}{{end}}
+{{define "link_url"}}{{if .M.Project}}{{.WorkspaceURL}}{{end}}{{end}}
+{{define "command_label"}}Or open in your terminal{{end}}
+{{define "command"}}{{if .M.Project}}repose attach {{.M.Project}}{{end}}{{end}}
+{{define "why"}}About your machines.{{end}}

@@ -18,11 +18,13 @@ import { matchNonMacShortcut } from './menu';
 import { RendererProtocolStore, RendererServer, resolveSafeStaticPath } from './rendererServer';
 import { parseEndpointLine, resolveSidecarBinary, SidecarManager } from './sidecar';
 import {
+	extractRendererOrigin,
 	isAllowedExternalUrl,
 	isLoopbackPreviewUrl,
 	isTrustedDaemonUrl,
 	parseDeepLink,
 	sanitizeLoopbackSubframeHeaders,
+	shouldAttachDaemonAuthHeader,
 	stripCspFrameAncestors
 } from './urlSafety';
 
@@ -45,6 +47,245 @@ describe('urlSafety', () => {
 		).toBe(true);
 		expect(isTrustedDaemonUrl('https://evil.example/desktop/v1/health', '127.0.0.1:49152')).toBe(false);
 		expect(isTrustedDaemonUrl('http://127.0.0.1:49152/other', '127.0.0.1:49152')).toBe(false);
+	});
+
+	it('extracts canonical renderer origins including custom repose-app:// scheme', () => {
+		expect(extractRendererOrigin('repose-app://desktop/workspace/kanali')).toBe('repose-app://desktop');
+		expect(extractRendererOrigin('repose-app://desktop')).toBe('repose-app://desktop');
+		expect(extractRendererOrigin('http://127.0.0.1:5173/workspace')).toBe('http://127.0.0.1:5173');
+		expect(extractRendererOrigin('http://localhost:3000/')).toBe('http://localhost:3000');
+		expect(extractRendererOrigin('about:blank')).toBeNull();
+		expect(extractRendererOrigin('javascript:alert(1)')).toBeNull();
+	});
+
+	it('attaches daemon bearer token ONLY for trusted top-level renderer frames, never preview iframes', () => {
+		const daemonAddr = '127.0.0.1:49152';
+		const trustedWc = new Set([7]);
+		const prodOrigins = new Set(['repose-app://desktop']);
+		const devOrigins = new Set(['http://127.0.0.1:5173']);
+
+		// Main frame on repose-app://desktop -> ALLOWED (XHR + WebSocket).
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'repose-app://desktop', url: 'repose-app://desktop/workspace' },
+					requestHeaders: { Origin: 'repose-app://desktop' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(true);
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `ws://${daemonAddr}/desktop/v1/machines/kanali/workspace/ws/v1/pty`,
+					webContentsId: 7,
+					resourceType: 'webSocket',
+					frame: { parent: null, origin: 'repose-app://desktop', url: 'repose-app://desktop/workspace' },
+					requestHeaders: { Origin: 'repose-app://desktop' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(true);
+
+		// Explicit dev renderer origin on top-level frame -> ALLOWED when configured.
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/health`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'http://127.0.0.1:5173', url: 'http://127.0.0.1:5173/workspace' },
+					requestHeaders: { Origin: 'http://127.0.0.1:5173' }
+				},
+				daemonAddr,
+				trustedWc,
+				devOrigins
+			)
+		).toBe(true);
+
+		// Preview iframe on http://localhost:3000 inside the trusted main window -> DENIED!
+		const mainFrameStub = { parent: null, origin: 'repose-app://desktop' };
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: mainFrameStub, origin: 'http://localhost:3000', url: 'http://localhost:3000/' },
+					requestHeaders: { Origin: 'http://localhost:3000' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Preview iframe opening a WebSocket to PTY -> DENIED!
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `ws://${daemonAddr}/desktop/v1/machines/kanali/workspace/ws/v1/pty`,
+					webContentsId: 7,
+					resourceType: 'webSocket',
+					frame: { parent: mainFrameStub, origin: 'http://localhost:3000', url: 'http://localhost:3000/app' },
+					requestHeaders: { Origin: 'http://localhost:3000' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Subframe that claims repose-app://desktop origin (e.g. nested about:blank iframe) -> DENIED because parent !== null!
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: mainFrameStub, origin: 'repose-app://desktop', url: '' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Missing frame / null frame / throwing frame getter -> DENIED!
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: null
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr'
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					get frame(): never {
+						throw new Error('frame destroyed');
+					}
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Sandboxed opaque origin ("null") or wrong origin -> DENIED!
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'null', url: 'repose-app://desktop/workspace' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'http://localhost:3000', url: 'http://localhost:3000/' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'repose-app://evil', url: 'repose-app://evil/' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// subFrame resourceType -> DENIED even if frame looks top-level.
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'subFrame',
+					frame: { parent: null, origin: 'repose-app://desktop', url: 'repose-app://desktop/' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Untrusted webContentsId -> DENIED.
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 99,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'repose-app://desktop', url: 'repose-app://desktop/' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
+
+		// Mismatched Origin request header -> DENIED.
+		expect(
+			shouldAttachDaemonAuthHeader(
+				{
+					url: `http://${daemonAddr}/desktop/v1/fleet`,
+					webContentsId: 7,
+					resourceType: 'xhr',
+					frame: { parent: null, origin: 'repose-app://desktop', url: 'repose-app://desktop/' },
+					requestHeaders: { Origin: 'http://localhost:3000' }
+				},
+				daemonAddr,
+				trustedWc,
+				prodOrigins
+			)
+		).toBe(false);
 	});
 
 	it('parses repose:// deep links', () => {

@@ -98,6 +98,7 @@ type Server struct {
 	capturer    *ScreenshotCapturer
 	notifier    *WorkspaceNotifier
 	idle        *IdleTracker
+	attention   *attentionBook
 	agentLogins *agentLoginManager
 	voice       *voiceService
 
@@ -218,6 +219,7 @@ func NewServer(cfg Config) *Server {
 		capturer:        capturer,
 		notifier:        notifier,
 		idle:            NewIdleTracker(),
+		attention:       newAttentionBook(),
 		voice:           newVoiceService(cfg.Voice),
 		gitCache:        NewCoalescer(2 * time.Second),
 		filesCache:      NewCoalescer(10 * time.Second),
@@ -273,6 +275,11 @@ func NewServer(cfg Config) *Server {
 			}()
 		},
 	)
+	// A turn that ends leaves its review bench on the desk: the files its reply
+	// links and the files it changed. The person's screen does not move.
+	s.runner.SetTurnEndedHook(func(machine, threadID string, turn Turn) {
+		go s.stageTurnFiles(machine, threadID, turn)
+	})
 	s.runner.SetTurnFailedHook(func(machine, threadID string) {
 		if s.runner.inOpenGoal(machine, threadID) {
 			return // the lead hears of it, and a goal that stands still is one alert
@@ -725,6 +732,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/threads/{id}", s.handleUpdateThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/settle-subagents", s.handleSettleSubagents)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}", s.handleDeleteThread)
+	s.mux.HandleFunc("PUT /api/v1/machines/{m}/attention", s.handleAttention)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/desk", s.handleGetDesk)
+	s.mux.HandleFunc("PUT /api/v1/machines/{m}/threads/{id}/desk", s.handlePutDesk)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/desk/items", s.handleAddDeskItem)
+	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}/desk/items", s.handleRemoveDeskItems)
+	s.mux.HandleFunc("PUT /api/v1/machines/{m}/threads/{id}/handoff", s.handlePutHandoff)
 
 	// Attachments
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/attachments", s.handleUploadAttachment)

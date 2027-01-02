@@ -191,6 +191,12 @@ func PlanResize() []string { return []string{PhaseWake, PhaseResize} }
 // here.
 func PlanSnapshot() []string { return []string{PhaseWake, PhaseSnapshot} }
 
+// PlanScheduledSnapshot is an API-scheduled snapshot (DECISIONS I-3047).
+// Unlike PlanSnapshot it omits PhaseWake so a frozen guest is snapshotted
+// directly from its synced disk without thawing or consuming plan memory
+// (I-1818), while hostd wakes a paused guest momentarily for fsfreeze.
+func PlanScheduledSnapshot() []string { return []string{PhaseSnapshot} }
+
 // PlanRestore destroys the stopped project's guest (keeping nothing),
 // builds when the project has no closure yet, restores, and starts.
 func PlanRestore(p *store.Project, hasClosure, start bool) []string {
@@ -699,7 +705,32 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 			return nil, uuid.Nil, false, err
 		}
 		discardSave, _ := op.Params["discard_rest_save"].(bool)
-		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_StopGuest{StopGuest: &hostdv1.StopGuest{GuestId: p.GuestID.String(), SnapshotFirst: snap, TimeoutS: 60, DiscardRestSave: discardSave}}}, *p.HostID, false, nil
+		var prevBlobPath string
+		var useRemoteStore bool
+		if snap {
+			owned, storeID, herr := e.hostRemoteStore(ctx, *p.HostID)
+			if herr != nil {
+				return nil, uuid.Nil, false, herr
+			}
+			useRemoteStore = owned && storeID != nil
+			if useRemoteStore {
+				if op.Params == nil {
+					op.Params = map[string]any{}
+				}
+				op.Params["snapshot_store_id"] = storeID.String()
+			} else {
+				delete(op.Params, "snapshot_store_id")
+			}
+			var prevStoreID *uuid.UUID
+			if useRemoteStore {
+				prevStoreID = storeID
+			}
+			prevBlobPath, err = e.latestLiveSnapshotPath(ctx, p.ID, prevStoreID)
+			if err != nil {
+				return nil, uuid.Nil, false, err
+			}
+		}
+		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_StopGuest{StopGuest: &hostdv1.StopGuest{GuestId: p.GuestID.String(), SnapshotFirst: snap, TimeoutS: 60, DiscardRestSave: discardSave, PrevBlobPath: prevBlobPath, UseRemoteStore: useRemoteStore}}}, *p.HostID, false, nil
 	case PhaseSnapshot:
 		if p.GuestID == nil || p.HostID == nil {
 			return nil, uuid.Nil, true, nil
@@ -720,7 +751,28 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 		if reason == "fork" {
 			reason = "manual"
 		}
-		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_Snapshot{Snapshot: &hostdv1.Snapshot{GuestId: p.GuestID.String(), Reason: reason}}}, *p.HostID, false, nil
+		owned, storeID, herr := e.hostRemoteStore(ctx, *p.HostID)
+		if herr != nil {
+			return nil, uuid.Nil, false, herr
+		}
+		useRemoteStore := owned && storeID != nil
+		if useRemoteStore {
+			if op.Params == nil {
+				op.Params = map[string]any{}
+			}
+			op.Params["snapshot_store_id"] = storeID.String()
+		} else {
+			delete(op.Params, "snapshot_store_id")
+		}
+		var prevStoreID *uuid.UUID
+		if useRemoteStore {
+			prevStoreID = storeID
+		}
+		prevBlobPath, err := e.latestLiveSnapshotPath(ctx, p.ID, prevStoreID)
+		if err != nil {
+			return nil, uuid.Nil, false, err
+		}
+		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_Snapshot{Snapshot: &hostdv1.Snapshot{GuestId: p.GuestID.String(), Reason: reason, PrevBlobPath: prevBlobPath, UseRemoteStore: useRemoteStore}}}, *p.HostID, false, nil
 	case PhaseDestroyGuest:
 		if p.GuestID == nil || p.HostID == nil {
 			return nil, uuid.Nil, true, nil
@@ -1214,27 +1266,39 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 		gidStr = store.NewID().String()
 		op.Params["new_guest_id"] = gidStr
 	}
+	useRemoteStore := snap.SnapshotStoreID != nil
 	// Host: the project's if it can take placements, else pick one.
 	hostID := uuid.Nil
 	if p.HostID != nil {
 		h, err := store.GetHost(ctx, e.pool, *p.HostID)
 		if err == nil && h.State == "ready" && !h.Draining {
-			hostID = h.ID
+			if !useRemoteStore || (h.OwnerAccountID != nil && *h.OwnerAccountID == p.UserID) {
+				hostID = h.ID
+			}
 		}
 	}
 	if to, ok := op.Params["to_host_id"].(string); ok && to != "" {
-		hostID = uuid.MustParse(to)
+		toID := uuid.MustParse(to)
+		if useRemoteStore {
+			h, err := store.GetHost(ctx, e.pool, toID)
+			if err != nil || h.OwnerAccountID == nil || *h.OwnerAccountID != p.UserID {
+				return nil, uuid.Nil, false, &opError{code: "invalid", msg: "target host is not one of this account's hosts"}
+			}
+			if h.State != "ready" || h.Draining {
+				return nil, uuid.Nil, false, &opError{code: "unavailable", msg: hostName(h) + " is not connected; pick another host or wait for it to come back"}
+			}
+		}
+		hostID = toID
 	}
 	if hostID == uuid.Nil {
 		// Where the snapshot is decides where it can be restored
-		// (DECISIONS I-1696): one taken on a host the account owns is on
-		// that host's own disk (I-1372), so only that host can restore
-		// it; one taken on repose's servers is in repose's store, which
-		// only those servers read. The project's placement used to
-		// decide, and a fleet snapshot restored `--as` landed on the
-		// account's Mac and failed "not in the store" (review-cli,
-		// 2026-11-27 08:51Z).
-		local, fleet, perr := e.snapshotHome(ctx, snap)
+		// (DECISIONS I-1696, I-3048): one taken on a host the account owns
+		// without remote storage is on that host's own disk (I-1372), so only
+		// that host can restore it; one in the account's BYO S3 store can
+		// restore onto any online owned host of the same account even when the
+		// original host is offline or lost; one taken on repose's servers is
+		// in repose's store, which only those servers read.
+		local, fleet, byo, perr := e.snapshotHome(ctx, snap)
 		if perr != nil {
 			return nil, uuid.Nil, false, perr
 		}
@@ -1255,6 +1319,10 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 			}
 			if fleet {
 				t.Hosted = true
+			}
+			if byo {
+				t.Hosted = false
+				t.Fleet = false
 			}
 			pk, err := scheduler.PickHost(ctx, tx, t, p.Class, p.HeldBytes(), p.VolumeBytes, e.now())
 			if err != nil {
@@ -1328,7 +1396,7 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers, Connectors: d.connectors,
 		Gpu: p.GPU,
 	}
-	r.BlobPath, r.Sha256 = snap.BlobPath, sha256Of(snap)
+	r.BlobPath, r.Sha256, r.UseRemoteStore = snap.BlobPath, sha256Of(snap), useRemoteStore
 	if isErofs(p) {
 		// A base image, never a closure (I-1458): both set is refused.
 		bi, err := e.erofsBase(ctx, op, p, hostID)
@@ -1688,7 +1756,16 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		return e.setState(ctx, p, "running")
 	case PhaseStopGuest:
 		if s := res.GetStop(); s != nil && s.BlobPath != "" {
-			if err := e.recordSnapshot(ctx, op, p, s.BlobPath, int64(s.Bytes), s.Sha256, s.BaseVersion, "stop"); err != nil {
+			if err := e.recordSnapshot(ctx, op, p, snapshotRecord{
+				BlobPath:      s.BlobPath,
+				Bytes:         reportedSnapshotBytes(s.Bytes, s.GetLogicalBytes()),
+				Sha256:        s.Sha256,
+				BaseVersion:   s.BaseVersion,
+				Reason:        "stop",
+				Format:        s.GetFormat(),
+				UploadedBytes: s.GetUploadedBytes(),
+				Packs:         s.GetPacks(),
+			}); err != nil {
 				return err
 			}
 		}
@@ -1726,10 +1803,29 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		return e.setState(ctx, p, "stopped")
 	case PhaseSnapshot:
 		s := res.GetSnapshot()
-		if s == nil || s.BlobPath == "" {
+		if s == nil {
 			return errors.New("snapshot result without a blob path")
 		}
-		return e.recordSnapshot(ctx, op, p, s.BlobPath, int64(s.Bytes), s.Sha256, s.BaseVersion, snapshotReason(op))
+		if s.GetUnchanged() {
+			if _, err := e.pool.Exec(ctx, "update projects set last_snapshot_check_at = now() where id = $1", p.ID); err != nil {
+				return err
+			}
+			e.log.Info("snapshot unchanged", "event", "snapshot_done", "project_id", p.ID.String(), "reason", snapshotReason(op))
+			return e.setResult(ctx, op, map[string]any{"unchanged": true})
+		}
+		if s.BlobPath == "" {
+			return errors.New("snapshot result without a blob path")
+		}
+		return e.recordSnapshot(ctx, op, p, snapshotRecord{
+			BlobPath:      s.BlobPath,
+			Bytes:         reportedSnapshotBytes(s.Bytes, s.GetLogicalBytes()),
+			Sha256:        s.Sha256,
+			BaseVersion:   s.BaseVersion,
+			Reason:        snapshotReason(op),
+			Format:        s.GetFormat(),
+			UploadedBytes: s.GetUploadedBytes(),
+			Packs:         s.GetPacks(),
+		})
 	case PhaseDestroyGuest:
 		if op.Kind != KindDestroy {
 			// Restore: the old guest is gone and hostd has released its
@@ -1832,33 +1928,165 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 // (DECISIONS I-703).
 const ForkSnapshotTTL = 24 * time.Hour
 
-// recordSnapshot writes the snapshot row. sha256 is the digest hostd
-// computed while uploading, "" from a hostd older than I-462.
-func (e *Engine) recordSnapshot(ctx context.Context, op *store.Op, p *store.Project, blobPath string, bytes int64, sha256, baseVersion, reason string) error {
+// hostRemoteStore reports whether hostID is an owned host and, if so, its
+// attached BYO snapshot store ID (nil when local-only).
+func (e *Engine) hostRemoteStore(ctx context.Context, hostID uuid.UUID) (owned bool, storeID *uuid.UUID, err error) {
+	var owner *uuid.UUID
+	err = e.pool.QueryRow(ctx, "select owner_account_id, snapshot_store_id from hosts where id = $1", hostID).Scan(&owner, &storeID)
+	if db.IsNoRows(err) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	return owner != nil, storeID, nil
+}
+
+// latestLiveSnapshotPath returns the project's newest live snapshot's
+// blob_path in the matching storage location (storeID for BYO S3, or nil for
+// fleet / local disk) for incremental snapshot index seeding (DECISIONS
+// I-3046, I-3048), or "" when none exists.
+func (e *Engine) latestLiveSnapshotPath(ctx context.Context, projectID uuid.UUID, storeID *uuid.UUID) (string, error) {
+	var path string
+	var err error
+	if storeID != nil {
+		err = e.pool.QueryRow(ctx, `select blob_path from snapshots
+			where project_id = $1 and deleted_at is null and gone_with_host is null and snapshot_store_id = $2
+			order by taken_at desc, created_at desc limit 1`, projectID, *storeID).Scan(&path)
+	} else {
+		err = e.pool.QueryRow(ctx, `select blob_path from snapshots
+			where project_id = $1 and deleted_at is null and gone_with_host is null and snapshot_store_id is null
+			order by taken_at desc, created_at desc limit 1`, projectID).Scan(&path)
+	}
+	if db.IsNoRows(err) {
+		return "", nil
+	}
+	return path, err
+}
+
+func (e *Engine) resolveSnapshotStore(ctx context.Context, op *store.Op, p *store.Project) (*uuid.UUID, string, error) {
+	if raw, ok := op.Params["snapshot_store_id"].(string); ok && raw != "" {
+		if id, err := uuid.Parse(raw); err == nil {
+			var exists bool
+			if err := e.pool.QueryRow(ctx, "select exists (select 1 from snapshot_stores where id = $1)", id).Scan(&exists); err != nil {
+				return nil, "", err
+			}
+			if exists {
+				return &id, "byo_s3", nil
+			}
+			return nil, "byo_s3", nil
+		}
+	}
+	if p.HostID != nil {
+		owned, storeID, err := e.hostRemoteStore(ctx, *p.HostID)
+		if err != nil {
+			return nil, "", err
+		}
+		if owned && storeID != nil {
+			return storeID, "byo_s3", nil
+		}
+	}
+	return nil, "", nil
+}
+
+type snapshotRecord struct {
+	BlobPath      string
+	Bytes         int64
+	Sha256        string
+	BaseVersion   string
+	Reason        string
+	Format        string
+	UploadedBytes uint64
+	Packs         []*hostdv1.SnapshotPackInfo
+}
+
+// reportedSnapshotBytes prefers logical compressed bytes for chunked snapshots
+// so snapshots.bytes reflects the full compressed snapshot size rather than
+// the small manifest blob size alone (I-3046).
+func reportedSnapshotBytes(raw, logical uint64) int64 {
+	if logical > 0 {
+		return int64(logical)
+	}
+	return int64(raw)
+}
+
+// recordSnapshot writes the snapshot row and its referenced pack rows in one
+// transaction. sha256 is the digest hostd computed while uploading, "" from a
+// hostd older than I-462.
+func (e *Engine) recordSnapshot(ctx context.Context, op *store.Op, p *store.Project, rec snapshotRecord) error {
 	id := store.NewID()
 	var expires *time.Time
 	if op.Kind == KindDestroy {
 		t := e.now().Add(30 * 24 * time.Hour)
 		expires = &t
 	}
-	if reason == "fork" {
+	if rec.Reason == "fork" {
 		// Long enough to fork from again after a copy failed, and no
 		// longer: it is not one of the project's snapshots (I-703).
 		t := e.now().Add(ForkSnapshotTTL)
 		expires = &t
 	}
-	var got uuid.UUID
-	err := e.pool.QueryRow(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at, expires_at, sha256, base_version) values ($1, $2, $3, $4, $5, $6, now(), $7, nullif($8, ''), coalesce(nullif($9, ''), (select base_version from projects where id = $2)))
-		on conflict (blob_path) do update set reason = excluded.reason, bytes = greatest(snapshots.bytes, excluded.bytes), expires_at = coalesce(excluded.expires_at, snapshots.expires_at), sha256 = coalesce(snapshots.sha256, excluded.sha256)
-		where snapshots.project_id = excluded.project_id
-		returning id`, id, p.ID, p.HostID, blobPath, bytes, reason, expires, sha256, baseVersion).Scan(&got)
+	format := rec.Format
+	if format == "" {
+		format = "extents"
+	}
+	var uploadedBytes *int64
+	if rec.UploadedBytes > 0 {
+		v := int64(rec.UploadedBytes)
+		uploadedBytes = &v
+	}
+	snapStoreID, storageBackend, err := e.resolveSnapshotStore(ctx, op, p)
 	if err != nil {
 		return err
 	}
-	if _, err := e.pool.Exec(ctx, "update ops set snapshot_id = $2 where id = $1", op.ID, got); err != nil {
+	packs := make([]store.SnapshotPack, 0, len(rec.Packs))
+	for _, pk := range rec.Packs {
+		if pk == nil {
+			continue
+		}
+		packs = append(packs, store.SnapshotPack{
+			BlobPath:        pk.GetBlobPath(),
+			Bytes:           int64(pk.GetBytes()),
+			Sha256:          pk.GetSha256(),
+			SnapshotStoreID: snapStoreID,
+			StorageBackend:  storageBackend,
+		})
+	}
+	var got uuid.UUID
+	var skippedPacks int
+	err = db.InTx(ctx, e.pool, func(tx db.Tx) error {
+		if err := tx.QueryRow(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at, expires_at, sha256, base_version, format, uploaded_bytes, snapshot_store_id, storage_backend)
+			values ($1, $2, $3, $4, $5, $6, now(), $7, nullif($8, ''), coalesce(nullif($9, ''), (select base_version from projects where id = $2)), $10, $11, $12, nullif($13, ''))
+			on conflict (blob_path) do update
+			  set reason = excluded.reason,
+			      bytes = greatest(snapshots.bytes, excluded.bytes),
+			      expires_at = coalesce(excluded.expires_at, snapshots.expires_at),
+			      sha256 = coalesce(snapshots.sha256, excluded.sha256),
+			      format = case when snapshots.format = 'extents' and excluded.format <> 'extents' then excluded.format else snapshots.format end,
+			      uploaded_bytes = coalesce(snapshots.uploaded_bytes, excluded.uploaded_bytes),
+			      snapshot_store_id = coalesce(snapshots.snapshot_store_id, excluded.snapshot_store_id),
+			      storage_backend = coalesce(snapshots.storage_backend, excluded.storage_backend)
+			where snapshots.project_id = excluded.project_id
+			returning id`, id, p.ID, p.HostID, rec.BlobPath, rec.Bytes, rec.Reason, expires, rec.Sha256, rec.BaseVersion, format, uploadedBytes, snapStoreID, storageBackend).Scan(&got); err != nil {
+			return err
+		}
+		if len(packs) > 0 {
+			var err error
+			skippedPacks, err = store.RecordSnapshotPacks(ctx, tx, p, got, packs)
+			if err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, "update ops set snapshot_id = $2 where id = $1", op.ID, got)
+		return err
+	})
+	if err != nil {
 		return err
 	}
-	e.log.Info("snapshot recorded", "event", "snapshot_done", "project_id", p.ID.String(), "reason", reason, "bytes", bytes)
+	if skippedPacks > 0 {
+		e.log.Warn("snapshot pack path outside project prefix", "event", "snapshot_done", "project_id", p.ID.String(), "skipped", skippedPacks)
+	}
+	e.log.Info("snapshot recorded", "event", "snapshot_done", "project_id", p.ID.String(), "reason", rec.Reason, "bytes", rec.Bytes, "format", format)
 	return e.setResult(ctx, op, map[string]any{"snapshot_id": got.String()})
 }
 
@@ -2040,23 +2268,28 @@ func vmSizeOf(v *hostdv1.VmSize) *store.VMSize {
 
 // snapshotHome is where snap can be restored from: local is the host of
 // the account's own whose disk holds it (I-1372), fleet whether it is in
-// repose's store, which only repose's servers read (DECISIONS I-1696). A
-// snapshot from before host_id was recorded is the fleet's.
-func (e *Engine) snapshotHome(ctx context.Context, snap *store.Snapshot) (local uuid.UUID, fleet bool, err error) {
+// repose's store, which only repose's servers read (DECISIONS I-1696), and
+// byo whether it lives in the account's BYO S3 bucket and can restore onto
+// any online owned host of the same account (DECISIONS I-3048). A snapshot
+// from before host_id was recorded is the fleet's.
+func (e *Engine) snapshotHome(ctx context.Context, snap *store.Snapshot) (local uuid.UUID, fleet bool, byo bool, err error) {
+	if snap.SnapshotStoreID != nil {
+		return uuid.Nil, false, true, nil
+	}
 	if snap.HostID == nil {
-		return uuid.Nil, true, nil
+		return uuid.Nil, true, false, nil
 	}
 	var owner *uuid.UUID
 	if err := e.pool.QueryRow(ctx, "select owner_account_id from hosts where id = $1", *snap.HostID).Scan(&owner); err != nil {
 		if db.IsNoRows(err) {
-			return uuid.Nil, true, nil
+			return uuid.Nil, true, false, nil
 		}
-		return uuid.Nil, false, err
+		return uuid.Nil, false, false, err
 	}
 	if owner != nil {
-		return *snap.HostID, false, nil
+		return *snap.HostID, false, false, nil
 	}
-	return uuid.Nil, true, nil
+	return uuid.Nil, true, false, nil
 }
 
 // hostName is "your host NAME" for a sentence, "your host" when unknown.
@@ -2121,6 +2354,7 @@ func (e *Engine) markDestroyed(ctx context.Context, op *store.Op, projectID uuid
 			if _, err := e.pool.Exec(ctx, `update snapshots s set gone_with_host = h.name
 				  from hosts h
 				 where s.project_id = $1 and s.host_id = h.id and h.owner_account_id is not null
+				   and s.snapshot_store_id is null
 				   and s.gone_with_host is null and s.deleted_at is null`, projectID); err != nil {
 				return err
 			}

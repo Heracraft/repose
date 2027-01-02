@@ -9,20 +9,22 @@
 {{end}}{{range .Steps}}
 {{.N}}. {{.Title}}{{if .Command}}
    {{.Command}}{{end}}
-{{end}}{{if .Command}}
-{{.CommandLabel}}
-  {{.Command}}
 {{end}}{{if .Buttons}}
 {{.ButtonsLabel}}
 {{range .Buttons}}  {{.Label}}: {{.URL}}
 {{end}}{{end}}{{if .Primary}}
 {{.Primary.Label}}: {{.Primary.URL}}
+{{end}}{{if .Secondary}}
+{{.Secondary.Label}}: {{.Secondary.URL}}
 {{end}}{{if .Quiet}}
 {{.Quiet.Label}}: {{.Quiet.URL}}
+{{end}}{{if .Command}}
+{{.CommandLabel}}
+  {{.Command}}
 {{end}}{{range .Lines}}
 {{.}}
 {{end}}
 --
-repose. Open the dashboard: {{.Dashboard}}
+repose · Workspace: {{.Workspace}} · Desktop app: {{.Download}} · Dashboard: {{.Dashboard}}
 {{if .Unsubscribe}}{{.Why}} Stop these emails: {{.Unsubscribe}}
 {{end}}

@@ -51,6 +51,8 @@ import type {
 	CreateTokenRequest,
 	OwnedHost,
 	HostOp,
+	HostStorage,
+	PutHostStorageRequest,
 	Placement,
 	Samples,
 	SampleWindow,
@@ -773,6 +775,16 @@ export async function transcribeAccountVoice(
 /** Ends an update hold on an owned host (I-2066). */
 export const clearHostUpdateHold = (id: string) =>
 	request<void>(`/hosts/${encodeURIComponent(id)}/update-hold`, { method: 'DELETE' });
+
+/** Account-wide BYO S3 snapshot bucket for owned hosts (I-3048). */
+export const getHostStorage = (opts: { passive?: boolean } = {}) =>
+	request<HostStorage>('/hosts/storage', opts);
+export const putHostStorage = (body: PutHostStorageRequest) =>
+	request<HostStorage>('/hosts/storage', { method: 'PUT', body });
+export const testHostStorage = () =>
+	request<{ ok: boolean }>('/hosts/storage/test', { method: 'POST' });
+export const deleteHostStorage = () =>
+	request<HostStorage>('/hosts/storage', { method: 'DELETE' });
 
 // Snapshots.
 export const getSamples = (id: string, window: SampleWindow) =>

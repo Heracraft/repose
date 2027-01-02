@@ -43,6 +43,7 @@ type bridgePeerKey struct{}
 type turnEvItem struct {
 	noticeID string // non-empty when backed by /run/repose/workspace/notices/<id>.json
 	ev       relay.WorkspaceTurnEvent
+	onFail   func() // optional callback when delivery fails or queue drops the event
 }
 
 // relayBridge maintains the local Unix-socket bridge between repose-workspace
@@ -186,6 +187,7 @@ func (b *relayBridge) startSocketLocked() error {
 	mux.HandleFunc("POST /internal/relay/delegate", b.handleSpawn)
 	// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
+	mux.HandleFunc("POST /internal/relay/subagent/manage", b.handleManageSubagent)
 	mux.HandleFunc("GET /internal/relay/models", b.handleModels)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
 	mux.HandleFunc("POST /internal/relay/trigger", b.handleTrigger)
@@ -845,17 +847,45 @@ func (b *relayBridge) NotifyTurnLifecycle(threadID, kind, state, summary string)
 // non-empty, notices/<noticeID>.json is removed only after guestd accepts the
 // POST so a SIGTERM or SIGKILL before 200 OK never loses the notification.
 func (b *relayBridge) NotifyTurnLifecycleWithID(noticeID, threadID, kind, state, summary string) {
+	b.NotifyTurnLifecycleForTarget(noticeID, threadID, "", kind, state, summary, nil)
+}
+
+// canWakeApprover reports whether this bridge is started and configured to
+// deliver turn lifecycle wakeups to guestd's hooks socket.
+func (b *relayBridge) canWakeApprover() bool {
+	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.started && !b.closed && !b.leaving
+}
+
+// NotifyTurnLifecycleForTarget enqueues a turn lifecycle event and optionally
+// ensures notifyThreadID (e.g. a full-mode parent approver, I-3050) receives it.
+// If onFail is non-nil, it is invoked asynchronously when delivery fails or the
+// event cannot be queued so callers can fall back cleanly.
+func (b *relayBridge) NotifyTurnLifecycleForTarget(noticeID, threadID, notifyThreadID, kind, state, summary string, onFail func()) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(threadID) == "" {
+		if onFail != nil {
+			go onFail()
+		}
 		return
+	}
+	maxSummary := 256
+	if kind == "needs_input" {
+		maxSummary = 512
 	}
 	b.enqueueTurnEvent(turnEvItem{
 		noticeID: noticeID,
 		ev: relay.WorkspaceTurnEvent{
-			ThreadID: threadID,
-			Kind:     kind,
-			State:    state,
-			Summary:  captureToolOutput(strings.TrimSpace(summary), 256),
+			ThreadID:       threadID,
+			Kind:           kind,
+			State:          state,
+			Summary:        captureToolOutput(strings.TrimSpace(summary), maxSummary),
+			NotifyThreadID: strings.TrimSpace(notifyThreadID),
 		},
+		onFail: onFail,
 	})
 }
 
@@ -878,12 +908,18 @@ func (b *relayBridge) NotifyGoalChainReset(threadID string) {
 
 func (b *relayBridge) enqueueTurnEvent(item turnEvItem) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(item.ev.ThreadID) == "" {
+		if item.onFail != nil {
+			go item.onFail()
+		}
 		return
 	}
 	b.mu.Lock()
 	running := b.started && !b.closed
 	b.mu.Unlock()
 	if !running {
+		if item.onFail != nil {
+			go item.onFail()
+		}
 		return
 	}
 	select {
@@ -894,6 +930,9 @@ func (b *relayBridge) enqueueTurnEvent(item turnEvItem) {
 		b.TriggerSync()
 		if item.noticeID != "" {
 			b.scheduleNoticeRetry()
+		}
+		if item.onFail != nil {
+			go item.onFail()
 		}
 	}
 }
@@ -1019,8 +1058,13 @@ func (b *relayBridge) turnEventLoop() {
 			if b.server == nil || b.server.runner == nil || b.server.runner.held == nil || len(b.server.runner.held.listNotices()) == 0 {
 				resetRetry()
 			}
-		} else if item.noticeID != "" {
-			armRetry()
+		} else {
+			if item.noticeID != "" {
+				armRetry()
+			}
+			if item.onFail != nil {
+				go item.onFail()
+			}
 		}
 	}
 	retryDisk := func() {
@@ -1745,6 +1789,89 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Branch:        td.Branch,
 		DefaultNotify: defaultNotify,
 		Hint:          spawnHint,
+	})
+}
+
+func (b *relayBridge) handleManageSubagent(w http.ResponseWriter, r *http.Request) {
+	if !b.authorizePeer(r) {
+		writeJSON(w, http.StatusForbidden, relay.WorkspaceManageSubagentResponse{
+			Code:   "unauthorized",
+			Reason: "caller not authorized on workspace relay bridge",
+		})
+		return
+	}
+	if !b.enterDeliver() {
+		writeJSON(w, http.StatusServiceUnavailable, relay.WorkspaceManageSubagentResponse{
+			Code:   relay.CodeNoReach,
+			Reason: "workspace daemon is restarting",
+		})
+		return
+	}
+	defer b.deliverWG.Done()
+	var req relay.WorkspaceManageSubagentRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, relay.WorkspaceManageSubagentResponse{
+			Code:   "invalid_argument",
+			Reason: "malformed manage_subagent payload",
+		})
+		return
+	}
+	localSlug := b.server.fleet.LocalSlug()
+	if localSlug == "" || !b.server.fleet.Exists(localSlug) {
+		writeJSON(w, http.StatusConflict, relay.WorkspaceManageSubagentResponse{
+			Code:   "no_reach",
+			Reason: "local workspace machine is unavailable",
+		})
+		return
+	}
+	res, err := b.server.runner.ManageSubagent(
+		r.Context(),
+		localSlug,
+		req.FromThreadID,
+		req.TargetThreadID,
+		req.Action,
+		req.AccessMode,
+		req.ApprovalID,
+		req.Scope,
+	)
+	if err != nil {
+		var merr *SubagentManageError
+		if errors.As(err, &merr) {
+			status := http.StatusConflict
+			switch merr.Code {
+			case relay.CodeInvalidArg:
+				status = http.StatusBadRequest
+			case relay.CodeForbidden:
+				status = http.StatusForbidden
+			case relay.CodeNotFound:
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, relay.WorkspaceManageSubagentResponse{
+				Code:   merr.Code,
+				Reason: merr.Reason,
+				Hint:   merr.Hint,
+			})
+			return
+		}
+		writeJSON(w, http.StatusConflict, relay.WorkspaceManageSubagentResponse{
+			Code:   "manage_failed",
+			Reason: err.Error(),
+		})
+		return
+	}
+	b.stateGen.Add(1)
+	b.TriggerSync()
+	if req.Action == "stop" || req.Action == "set_mode" || req.Action == "clear" {
+		b.server.keepWord(localSlug, req.TargetThreadID)
+	}
+	writeJSON(w, http.StatusOK, relay.WorkspaceManageSubagentResponse{
+		ThreadID:   res.ThreadID,
+		Action:     res.Action,
+		AccessMode: res.AccessMode,
+		Status:     res.Status,
+		ApprovalID: res.ApprovalID,
+		Decision:   res.Decision,
+		Settled:    res.Settled,
 	})
 }
 

@@ -1,10 +1,10 @@
-Your Own hardware trial has ended
+Your Own hardware trial ended
 
-Your trial ended on 14 December 2026 at 14:00 UTC. The machines that were running on your hosts were snapshotted and stopped. Nothing is deleted: your hosts, machines and snapshots are where they were.
+Your trial ended on 14 December 2026 at 14:00 UTC. We snapshotted and stopped the machines running on your hosts. We deleted nothing: your hosts, machines, and snapshots stay where you left them.
 
-Own hardware is $10.00 a month for any number of hosts. Choose it, then start your machines again.
+Own hardware is $10.00 a month for any number of hosts. Choose it, then start your machines again in Workspace or from your terminal.
 
-Your plan: https://repose.run/billing
+Choose Own hardware: https://repose.run/billing
 
 --
-repose. Open the dashboard: https://repose.run
+repose · Workspace: https://repose.run/workspace · Desktop app: https://repose.run/download · Dashboard: https://repose.run
